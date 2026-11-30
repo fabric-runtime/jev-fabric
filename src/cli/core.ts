@@ -28,7 +28,7 @@ export function platformOf(platform: string, arch: string): string {
 }
 
 /** The release. 0.8.1 was the last Bend build; 0.9.0 is the first TypeScript one. */
-export const RELEASE = '0.9.0'
+export const RELEASE = '0.9.1'
 /**
  * The version every machine-readable surface reports (capabilities, the serve
  * banner): the release with the `-native` suffix 0.8.1 had, which clients and

@@ -17,7 +17,7 @@ child literally.
 ## Check the install
 
 ```bash
-jev-fabric -- --version        # 0.9.0-native (Bun 1.4.4; darwin-arm64)
+jev-fabric -- --version        # 0.9.1-native (Bun 1.4.4; darwin-arm64)
 jev-fabric -- capabilities     # {"version":…,"protocol":2,"store":1,"platform":…,"features":[…]}
 ```
 

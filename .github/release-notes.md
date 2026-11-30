@@ -1,5 +1,11 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.9.1
+
+- Updated `gdp-wired` and `gdp-wired-cli` to `0.64.0` and re-proved all 303 pure-core laws (`bun run laws`).
+- Unchanged: every CLI verb, its arguments, exit codes and JSON; the `serve`
+  protocol (2); the store format (1).
+
 ## Changes in 0.9.0
 
 jev-fabric is now TypeScript on Bun, compiled to one executable with
