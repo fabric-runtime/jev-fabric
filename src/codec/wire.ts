@@ -217,7 +217,7 @@ export function decimalOf(value: Json, maximum: bigint): Decimal {
   guard(!m.negative, 'negative wire scalar')
   if (digits.length + up >= down) {
     const count = digits.length + up - down
-    guard(count <= 1, 'wire scalar out of range')
+    guard(count <= maximum.toString().length, 'wire scalar out of range')
     const padding = '0'.repeat(Math.max(0, count - digits.length))
     const whole = BigInt(`0${digits.slice(0, count)}${padding}`)
     return decimalChecked(whole, digits.slice(count), maximum)

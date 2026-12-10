@@ -162,13 +162,70 @@ export interface MonitorRecord {
 
 export type DecisionJSON = null | boolean | number | string | DecisionJSON[] | { [key: string]: DecisionJSON };
 export type DecisionDescription = string | DecisionJSON[] | { [key: string]: DecisionJSON };
+export type DecisionImageDetail = 'low' | 'high' | 'auto' | 'original';
+export type DecisionMediaResolution = 'low' | 'medium' | 'high' | 'ultra_high';
+export interface DecisionImage {
+  type?: 'image';
+  data: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  ref?: string;
+  detail?: DecisionImageDetail;
+  resolution?: DecisionMediaResolution;
+}
+export interface DecisionQuestionImage {
+  type?: 'image';
+  data?: string;
+  uri?: string;
+  mimeType?: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  detail?: DecisionImageDetail;
+}
+export type DecisionMedia =
+  | {
+      type: 'image';
+      data?: string;
+      uri?: string;
+      mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | 'image/heic' | 'image/heif' | 'image/bmp' | 'image/tiff';
+      ref?: string;
+      detail?: DecisionImageDetail;
+      resolution?: DecisionMediaResolution;
+    }
+  | {
+      type: 'audio';
+      data?: string;
+      uri?: string;
+      mimeType: string;
+      channels?: number;
+      sampleRate?: number;
+      processing?: 'static' | { type: 'static'; start_offset?: string; end_offset?: string };
+    }
+  | {
+      type: 'video';
+      data?: string;
+      uri?: string;
+      mimeType: string;
+      resolution?: DecisionMediaResolution;
+      processing?: 'static' | 'agentic' | { type: 'static'; start_offset?: string; end_offset?: string; fps?: number; content_layers?: ('frames' | 'audio' | 'transcript')[] };
+      name?: string;
+    }
+  | {
+      type: 'document';
+      data?: string;
+      uri?: string;
+      mimeType: string;
+      resolution?: DecisionMediaResolution;
+      processing?: 'static' | {
+        type: 'static';
+        page_options?: { start_page?: number; end_page?: number; content_layers?: ('page_image' | 'page_text')[] };
+        spreadsheet_options?: { visible_cells?: string; sheet_index?: number; content_layers?: ('visual' | 'data' | 'formulas')[] };
+      };
+    };
 export type DecisionQuestion =
-  | { type: 'choice'; instructions: DecisionDescription; criteria: Record<string, DecisionDescription | null> }
-  | { type: 'score'; instructions: DecisionDescription; criteria: DecisionDescription[] }
-  | { type: 'boolean' | 'bool' | 'noul' | 'predicate'; instructions: DecisionDescription; criteria?: { true?: DecisionDescription; false?: DecisionDescription } }
+  | { type: 'choice'; instructions: DecisionDescription; criteria: Record<string, DecisionDescription | null>; images?: DecisionQuestionImage[] }
+  | { type: 'score'; instructions: DecisionDescription; criteria: DecisionDescription[]; images?: DecisionQuestionImage[] }
+  | { type: 'boolean' | 'bool' | 'noul' | 'predicate'; instructions: DecisionDescription; criteria?: { true?: DecisionDescription; false?: DecisionDescription }; images?: DecisionQuestionImage[] }
   /** TypeSafe only (Jev 1.14): one bounding box around what the instructions name, in an image of the request. */
   | { type: 'box'; instructions: DecisionDescription };
-export type DecisionAPI = 'system-one' | 'cloudflare' | 'openai-decisions' | 'vercel-evaluate' | 'llama-cpp' | 'llama-system-one' | 'anthropic' | 'google';
+export type DecisionAPI = 'system-one' | 'cloudflare' | 'openai-decisions' | 'gemini-decisions' | 'vercel-evaluate' | 'llama-cpp' | 'llama-system-one' | 'anthropic' | 'google';
 export interface DecisionProvider {
   provider: string;
   api: DecisionAPI | '';
@@ -209,7 +266,7 @@ export interface DecisionResolution {
   generated: boolean;
   profile?: string;
 }
-export type DecisionEvidence = Pick<DecisionRequest, 'state' | 'questions' | 'images'>;
+export type DecisionEvidence = Pick<DecisionRequest, 'state' | 'questions' | 'images' | 'media'>;
 export interface DecisionCallOptions { timeoutMs?: number; credential?: string }
 type FrozenDecisionJSON = null | boolean | number | string | readonly FrozenDecisionJSON[] | { readonly [key: string]: FrozenDecisionJSON };
 export type DecisionTargetSnapshot = Readonly<Omit<DecisionTarget, 'providerOptions'>> & {
@@ -231,7 +288,9 @@ export interface DecisionRequest {
   /** Explicit endpoint override. Hosted endpoints require HTTPS. */
   endpoint?: string;
   /** `ref` places the image for TypeSafe (which requires it): the image goes wherever that text appears in the state, instructions or criteria. */
-  images?: { type?: 'image'; data: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; ref?: string }[];
+  images?: DecisionImage[];
+  /** Multimodal inputs (image/audio/video/document, inline base64 `data` or HTTPS `uri`). Audio, video and documents are supported by `gemini-decisions`. */
+  media?: DecisionMedia[];
   /** Permit plain HTTP only to literal loopback addresses. */
   allowLocal?: boolean;
   /** Required for prompted Anthropic/Gemini estimates, not native decision probabilities. */
@@ -240,7 +299,7 @@ export interface DecisionRequest {
   temperature?: number;
 }
 export type DecisionAnswer =
-  | { type: 'boolean'; probability: number }
+  | { type: 'boolean'; probability: number; confidence?: number }
   | { type: 'choice'; choice: string; probabilities?: Record<string, number>; confidence?: number }
   | { type: 'score'; score: number; probabilities?: Record<string, number>; confidence?: number; legend?: Record<string, DecisionDescription> }
   /** Edges are fractions of the image's height (top, bottom) and width (left, right) from its top-left corner. */
@@ -290,7 +349,7 @@ export class FabricError extends Error {
   }
 }
 
-const decisionAPIs: readonly DecisionAPI[] = ['system-one', 'cloudflare', 'openai-decisions', 'vercel-evaluate', 'llama-cpp', 'llama-system-one', 'anthropic', 'google'];
+const decisionAPIs: readonly DecisionAPI[] = ['system-one', 'cloudflare', 'openai-decisions', 'gemini-decisions', 'vercel-evaluate', 'llama-cpp', 'llama-system-one', 'anthropic', 'google'];
 const targetFields = ['provider', 'api', 'model', 'endpoint', 'allowLocal', 'allowGenerated', 'providerOptions', 'temperature'];
 const secretField = (key: string): boolean => /secret|password|credential|apikey|authorization/.test(key.toLowerCase().replace(/[^a-z0-9]/g, '')) || ['auth', 'headers', 'token', 'accesstoken', 'refreshtoken', 'privatekey'].includes(key.toLowerCase().replace(/[^a-z0-9]/g, ''));
 function invalidConfig(): never { throw new TypeError('Invalid decision target/profile: expected non-secret, finite JSON with only supported fields'); }
@@ -611,7 +670,7 @@ export class Fabric {
     if (typeof bound !== 'string') {
       const request = (evidence: DecisionEvidence): DecisionRequest => {
         const copy = cloneJSON(evidence) as unknown as DecisionEvidence;
-        objectFields(copy, ['state', 'questions', 'images']);
+        objectFields(copy, ['state', 'questions', 'images', 'media']);
         return { ...copy, ...cloneJSON(bound) as unknown as DecisionTarget };
       };
       return Object.freeze({

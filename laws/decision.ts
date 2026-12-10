@@ -56,11 +56,11 @@ function chooseHeld() {
 // unchanged with no profile, whatever the document and ambient selector.
 function bypassHeld() {
   const r = rand(31)
-  const providers = ['openai', 'openrouter', 'vercel-ai-gateway', 'typesafe']
+  const providers = ['openai', 'gemini', 'openrouter', 'vercel-ai-gateway', 'typesafe']
   for (let t = 0; t < 600; t++) {
-    const entries = Array.from({length: r(4)}, (_, i) => [NAMES[i + 1]!, fromJs({provider: providers[r(4)], model: `m${r(5)}`})] as [string, Json])
+    const entries = Array.from({length: r(4)}, (_, i) => [NAMES[i + 1]!, fromJs({provider: providers[r(5)], model: `m${r(5)}`})] as [string, Json])
     const doc: Profiles.Document = {profiles: entries, default: r(2) && entries.length ? entries[0]![0] : ''}
-    const request = jobj([['provider', jstr(providers[r(4)]!)]])
+    const request = jobj([['provider', jstr(providers[r(5)]!)]])
     const got = Profiles.applyDocument(request, doc, NAMES[r(NAMES.length)]!)
     if (!got.ok || got.value.profile !== '' || JSON.stringify(got.value.request) !== JSON.stringify(request)) return {checked: t, failure: `applyDocument(${JSON.stringify(request)}) = ${JSON.stringify(got)}`}
   }
@@ -135,7 +135,7 @@ function targetHeld() {
   const models = ['', 'request-model']
   const ambient = ['', 'ambient-a', 'ambient-b']
   const endpoints = ['', 'https://ambient-a.test/x', 'https://ambient-b.test/y', 'http://example.com/']
-  const providers = ['openai', 'openrouter', 'typesafe', 'cloudflare-workers-ai', 'custom']
+  const providers = ['openai', 'gemini', 'openrouter', 'typesafe', 'cloudflare-workers-ai', 'custom']
   let checked = 0
   for (let t = 0; t < 600; t++) {
     const provider = providers[r(providers.length)]!
@@ -162,13 +162,18 @@ function targetHeld() {
 
 // ---- Alias canonicalization (DecisionConfig.canonical) ------------------------------
 //
-// A provider name as a natural: 1 vercel-ai-gateway, 2 vercel, others themselves.
+// A provider name as a natural:
+//   1 vercel-ai-gateway -> 2 vercel
+//   3 gemini-decisions  -> 5 gemini
+//   4 google-decisions  -> 5 gemini
+//   others themselves.
 
 const canonicalFun = (swap = false) =>
   fun('canonical provider')
     .inputs({p: nat})
     .returns(({p}) => {
-      const once = (x: ReturnType<typeof nat.from> | any) => when(x.eq(1), 2, swap ? when(x.eq(2), 1, x) : x)
+      const once = (x: ReturnType<typeof nat.from> | any) =>
+        when(x.eq(1), 2, when(x.eq(3).or(x.eq(4)), 5, swap ? when(x.eq(2), 1, x) : x))
       const c1 = once(p)
       return {c1, c2: once(c1)}
     })
@@ -176,7 +181,7 @@ const canonical = canonicalFun()
 const canonicalLaws = (f: typeof canonical) => [f.law('canonical_provider_is_idempotent: canonicalizing twice is canonicalizing once', () => [], ({c1, c2}) => c2.eq(c1))]
 
 function canonicalHeld() {
-  const names = ['', 'vercel-ai-gateway', 'vercel', 'openai', 'custom', 'Vercel-AI-Gateway']
+  const names = ['', 'vercel-ai-gateway', 'vercel', 'gemini-decisions', 'google-decisions', 'gemini', 'openai', 'google', 'custom', 'Vercel-AI-Gateway']
   let n = 0
   for (const [i, p] of names.entries()) {
     n++

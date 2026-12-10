@@ -39,6 +39,10 @@ const server: ReturnType<typeof Bun.serve> = Bun.serve({
       await Bun.sleep(3000);
       return new Response(decision());
     }
+    if (path.startsWith('/gemini')) return new Response(JSON.stringify({
+      answers: { q: { type: 'noul', noul: 0.88, confidence: 0.88 } },
+      usage: { total_input_tokens: 15, total_output_tokens: 0, total_tokens: 15 },
+    }));
     if (path.startsWith('/bad')) return new Response(JSON.stringify({ model: 'm', answers: { wrong: { type: 'noul', noul: 0.5 } }, usage: { input_tokens: 3, output_tokens: 1 } }));
     return new Response(decision());
   },
@@ -338,6 +342,7 @@ const PRESETS = [
   ['vercel-evaluate', 'vercel-evaluate', 'typesafe-ai/jev', 'https://ai-gateway.vercel.sh/v1/evaluate', 'AI_GATEWAY_API_KEY', 'unsupported', false],
   ['vercel-decisions', 'openai-decisions', 'openai/gpt-6-luna-decisions', 'https://ai-gateway.vercel.sh/v1/decisions', 'AI_GATEWAY_API_KEY', 'unsupported', false],
   ['openai', 'openai-decisions', 'gpt-6-luna', 'https://api.openai.com/v1/decisions', 'OPENAI_API_KEY', 'supported', false],
+  ['gemini', 'gemini-decisions', 'gemini-decision-1', 'https://generativelanguage.googleapis.com/v1beta/decisions', 'GEMINI_API_KEY', 'supported', false],
   ['cloudflare-workers-ai', 'cloudflare', 'typesafe/jev', 'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run', 'CLOUDFLARE_API_TOKEN', 'model-dependent', false],
   ['opencode', 'system-one', 'jev-1.13', 'https://opencode.ai/zen/v1/systemone', 'OPENCODE_API_KEY', 'unsupported', false],
   ['llama.cpp', 'llama-cpp', 'local', 'http://127.0.0.1:8080', 'LLAMA_API_KEY', 'unsupported', false],
@@ -349,7 +354,7 @@ const PRESETS = [
   ({ provider, api, defaultModel, endpoint, credentialEnv, imageSupport, generated }));
 
 describe.concurrent('decisions offline', () => {
-  test('decision-providers lists the 14 registered presets; serve answers the same', async () => {
+  test('decision-providers lists the 15 registered presets; serve answers the same', async () => {
     const r = await run(['decision-providers'], { env: { PATH: '/nonexistent' } });
     expect([r.code, r.err]).toEqual([0, '']);
     expectOut(r.out, [PRESETS], 'std');
@@ -474,6 +479,28 @@ describe.concurrent('decide against a local fake endpoint (http://127.0.0.1, all
     expect(keyed.code).toBe(0);
     expect(hits('/v1/cli-key')[0]!.headers.authorization).toBe(`Bearer ${KEY}`);
     expect(keyed.out).not.toContain(KEY);
+    // Gemini Decisions sends x-goog-api-key and normalizes native noul/usage.
+    const geminiPath = writeRequest('local-gemini.json', {
+      provider: 'gemini',
+      endpoint: `http://127.0.0.1:${server.port}/gemini`,
+      allowLocal: true,
+      state: 'invoice text',
+      questions: { q: { type: 'boolean', instructions: 'Is it paid?' } },
+    });
+    const geminiRun = await run(['decide', geminiPath], { env: env({ GOOGLE_API_KEY: KEY }) });
+    expect([geminiRun.code, geminiRun.err]).toEqual([0, '']);
+    expect(JSON.parse(geminiRun.out)).toMatchObject({
+      httpStatus: 200,
+      status: 'ok',
+      provider: 'gemini',
+      api: 'gemini-decisions',
+      model: 'gemini-decision-1',
+      answers: { q: { type: 'boolean', probability: 0.88, confidence: 0.88 } },
+      usage: { input_tokens: 15, output_tokens: 0 },
+      provenance: { kind: 'native' },
+    });
+    expect(hits('/gemini')[0]!.headers['x-goog-api-key']).toBe(KEY);
+    expect(geminiRun.out).not.toContain(KEY);
   });
 
   test('budgets: a reported-token overshoot, unknown usage and HTTP errors are results that exhaust the budget', async () => {

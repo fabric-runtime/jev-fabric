@@ -110,6 +110,7 @@ class FabricTest(unittest.TestCase):
             self.assertIn("decisions", fabric.ready["features"])
             providers = fabric.decision_providers()
             self.assertTrue(any(p["provider"] == "openai" for p in providers))
+            self.assertTrue(any(p["provider"] == "gemini" and p["api"] == "gemini-decisions" for p in providers))
             self.assertEqual(fabric.validate_decision(request), request)
             with self.assertRaises(FabricError) as caught:
                 fabric.decide(request)
@@ -221,7 +222,7 @@ for line in sys.stdin:
                 target = json.loads(os.environ["BAD_TARGET_ONCE"])
             result["profile"] = request["profile"]
         else:
-            target.update({k: v for k, v in request.items() if k not in ("state", "questions", "images")})
+            target.update({k: v for k, v in request.items() if k not in ("state", "questions", "images", "media")})
         if not request.get("questions"):
             print(json.dumps({"id": wire["id"], "ok": False,
                               "error": {"code": 22, "message": "invalid evidence"}}), flush=True)

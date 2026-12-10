@@ -7,7 +7,7 @@
 
 import * as Codec from '../codec/codec.ts'
 import type {Json, Member} from '../codec/json.ts'
-import {field, jarr, jobj, jstr, NULL} from '../codec/json.ts'
+import {field, jarr, jnum, jobj, jstr, NULL} from '../codec/json.ts'
 import type {Result} from '../codec/result.ts'
 import {Failure, attempt, guard, unwrap as unwrapResult} from '../codec/result.ts'
 import {cpLength, utf8Width, isScalar} from '../codec/text.ts'
@@ -115,17 +115,165 @@ function imageRef(value: Json | undefined): void {
   if (stringCost(value.v, 1024) === null) throw new Failure(22, 'image ref exceeds 1024 bytes')
 }
 
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const GEMINI_IMAGE_MIMES = [...IMAGE_MIMES, 'image/heic', 'image/heif', 'image/bmp', 'image/tiff']
+const AUDIO_MIMES = [
+  'audio/wav',
+  'audio/mp3',
+  'audio/mpeg',
+  'audio/aiff',
+  'audio/aac',
+  'audio/ogg',
+  'audio/flac',
+  'audio/m4a',
+  'audio/l16',
+  'audio/opus',
+  'audio/alaw',
+  'audio/mulaw',
+  'audio/webm',
+]
+const VIDEO_MIMES = ['video/mp4', 'video/mpeg', 'video/mpg', 'video/mov', 'video/avi', 'video/x-flv', 'video/webm', 'video/wmv', 'video/3gpp']
+const DOCUMENT_MIMES = [
+  'application/pdf',
+  'text/csv',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.oasis.opendocument.presentation',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.template',
+  'application/vnd.oasis.opendocument.text',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
+  'application/vnd.oasis.opendocument.spreadsheet',
+]
+const IMAGE_DETAILS = ['low', 'high', 'auto', 'original']
+const MEDIA_RESOLUTIONS = ['low', 'medium', 'high', 'ultra_high']
+
+function optionalEnum(value: Json | undefined, allowed: readonly string[], message: string): void {
+  if (value === undefined) return
+  if (value.t !== 'str' || !allowed.includes(value.v)) throw new Failure(22, message)
+}
+
+function mediaUri(value: Json): string {
+  const u = W.string(value)
+  guard(u.startsWith('https://') && cpLength(u) <= 4096, 'invalid media URI')
+  for (let i = 0; i < u.length; i++) {
+    const c = u.charCodeAt(i)
+    guard(c >= 33 && c <= 126 && c !== 92, 'invalid media URI')
+  }
+  const rest = u.slice(8)
+  const stop = rest.search(/[/?#]/)
+  const authority = stop < 0 ? rest : rest.slice(0, stop)
+  guard(authority !== '' && !authority.includes('@') && /^[0-9A-Za-z.-]+(?::[0-9]+)?$/.test(authority), 'invalid media URI')
+  return u
+}
+
+function positiveInt(value: Json, max: bigint, message: string): void {
+  const n = W.scalar(value, 0, max)
+  guard(n >= 1n, message)
+}
+
+function durationString(value: Json, message: string): void {
+  const s = W.string(value)
+  guard(/^[0-9]+(\.[0-9]+)?s$/.test(s), message)
+}
+
+function stringArrayEnum(value: Json, allowed: readonly string[], message: string): void {
+  const items = W.array(value)
+  guard(items.length >= 1 && items.length <= allowed.length, message)
+  for (const item of items) {
+    if (item.t !== 'str' || !allowed.includes(item.v)) throw new Failure(22, message)
+  }
+}
+
+function audioProcessing(value: Json | undefined): void {
+  if (value === undefined) return
+  if (value.t === 'str') {
+    guard(value.v === 'static', 'invalid audio processing mode')
+    return
+  }
+  const fields = W.object(value)
+  guard(W.only(fields, ['type', 'start_offset', 'end_offset']), 'unknown audio processing field')
+  guard(W.string(W.need(value, 'type')) === 'static', 'invalid audio processing mode')
+  const start = field(value, 'start_offset')
+  const end = field(value, 'end_offset')
+  if (start !== undefined) durationString(start, 'invalid audio offset')
+  if (end !== undefined) durationString(end, 'invalid audio offset')
+}
+
+function videoProcessing(value: Json | undefined): void {
+  if (value === undefined) return
+  if (value.t === 'str') {
+    guard(value.v === 'static' || value.v === 'agentic', 'invalid video processing mode')
+    return
+  }
+  const fields = W.object(value)
+  guard(W.only(fields, ['type', 'start_offset', 'end_offset', 'fps', 'content_layers']), 'unknown video processing field')
+  guard(W.string(W.need(value, 'type')) === 'static', 'invalid video processing mode')
+  const start = field(value, 'start_offset')
+  const end = field(value, 'end_offset')
+  const fps = field(value, 'fps')
+  const layers = field(value, 'content_layers')
+  if (start !== undefined) durationString(start, 'invalid video offset')
+  if (end !== undefined) durationString(end, 'invalid video offset')
+  if (fps !== undefined) {
+    const d = W.decimal(fps, 1000n)
+    guard(d.whole > 0n || /[1-9]/.test(d.fraction), 'invalid video fps')
+  }
+  if (layers !== undefined) stringArrayEnum(layers, ['frames', 'audio', 'transcript'], 'invalid video content_layers')
+}
+
+function pageOptions(value: Json): void {
+  const fields = W.object(value)
+  guard(W.only(fields, ['start_page', 'end_page', 'content_layers']), 'unknown document page_options field')
+  const start = field(value, 'start_page')
+  const end = field(value, 'end_page')
+  const layers = field(value, 'content_layers')
+  if (start !== undefined) positiveInt(start, 2147483647n, 'invalid document start_page')
+  if (end !== undefined) positiveInt(end, 2147483647n, 'invalid document end_page')
+  if (layers !== undefined) stringArrayEnum(layers, ['page_image', 'page_text'], 'invalid document content_layers')
+}
+
+function spreadsheetOptions(value: Json): void {
+  const fields = W.object(value)
+  guard(W.only(fields, ['visible_cells', 'sheet_index', 'content_layers']), 'unknown document spreadsheet_options field')
+  const cells = field(value, 'visible_cells')
+  const sheet = field(value, 'sheet_index')
+  const layers = field(value, 'content_layers')
+  if (cells !== undefined) guard(identifier(W.string(cells), 128), 'invalid document visible_cells')
+  if (sheet !== undefined) positiveInt(sheet, 2147483647n, 'invalid document sheet_index')
+  if (layers !== undefined) stringArrayEnum(layers, ['visual', 'data', 'formulas'], 'invalid spreadsheet content_layers')
+}
+
+function documentProcessing(value: Json | undefined): void {
+  if (value === undefined) return
+  if (value.t === 'str') {
+    guard(value.v === 'static', 'invalid document processing mode')
+    return
+  }
+  const fields = W.object(value)
+  guard(W.only(fields, ['type', 'page_options', 'spreadsheet_options']), 'unknown document processing field')
+  guard(W.string(W.need(value, 'type')) === 'static', 'invalid document processing mode')
+  const pages = field(value, 'page_options')
+  const sheets = field(value, 'spreadsheet_options')
+  if (pages !== undefined) pageOptions(pages)
+  if (sheets !== undefined) spreadsheetOptions(sheets)
+}
+
 function images(items: Json[]): void {
   for (const image of items) {
     const fields = W.object(image)
-    guard(W.only(fields, ['type', 'data', 'mimeType', 'ref']), 'unknown image field')
+    guard(W.only(fields, ['type', 'data', 'mimeType', 'ref', 'detail', 'resolution']), 'unknown image field')
     const t = field(image, 'type')
     guard(t === undefined || (t.t === 'str' && t.v === 'image'), 'invalid image type')
     imageRef(field(image, 'ref'))
+    optionalEnum(field(image, 'detail'), IMAGE_DETAILS, 'invalid image detail')
+    optionalEnum(field(image, 'resolution'), MEDIA_RESOLUTIONS, 'invalid media resolution')
     const data = W.string(W.need(image, 'data'))
     guard(data !== '' && base64(data), 'invalid image base64')
     const mime = W.string(W.need(image, 'mimeType'))
-    guard(['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime), 'invalid image MIME type')
+    guard(IMAGE_MIMES.includes(mime), 'invalid image MIME type')
   }
 }
 
@@ -136,11 +284,99 @@ function optionalImages(value: Json | undefined): void {
   images(items)
 }
 
+function mediaItem(item: Json): void {
+  const fields = W.object(item)
+  const kindText = W.string(W.need(item, 'type'))
+  const data = field(item, 'data')
+  const uri = field(item, 'uri')
+  guard((data !== undefined) !== (uri !== undefined), 'media item requires exactly one of data or uri')
+  if (data !== undefined) {
+    const raw = W.string(data)
+    guard(raw !== '' && base64(raw), 'invalid media base64')
+  }
+  if (uri !== undefined) mediaUri(uri)
+  const mime = W.string(W.need(item, 'mimeType'))
+  switch (kindText) {
+    case 'image':
+      guard(W.only(fields, ['type', 'data', 'uri', 'mimeType', 'ref', 'detail', 'resolution']), 'unknown media field')
+      guard(GEMINI_IMAGE_MIMES.includes(mime), 'invalid image MIME type')
+      imageRef(field(item, 'ref'))
+      optionalEnum(field(item, 'detail'), IMAGE_DETAILS, 'invalid image detail')
+      optionalEnum(field(item, 'resolution'), MEDIA_RESOLUTIONS, 'invalid media resolution')
+      return
+    case 'audio': {
+      guard(W.only(fields, ['type', 'data', 'uri', 'mimeType', 'channels', 'sampleRate', 'processing']), 'unknown media field')
+      guard(AUDIO_MIMES.includes(mime), 'invalid audio MIME type')
+      const channels = field(item, 'channels')
+      const sampleRate = field(item, 'sampleRate')
+      if (channels !== undefined) positiveInt(channels, 256n, 'invalid audio channels')
+      if (sampleRate !== undefined) positiveInt(sampleRate, 1000000n, 'invalid audio sampleRate')
+      audioProcessing(field(item, 'processing'))
+      return
+    }
+    case 'video': {
+      guard(W.only(fields, ['type', 'data', 'uri', 'mimeType', 'resolution', 'processing', 'name']), 'unknown media field')
+      guard(VIDEO_MIMES.includes(mime), 'invalid video MIME type')
+      optionalEnum(field(item, 'resolution'), MEDIA_RESOLUTIONS, 'invalid media resolution')
+      videoProcessing(field(item, 'processing'))
+      optionalString(field(item, 'name'), 256)
+      return
+    }
+    case 'document':
+      guard(W.only(fields, ['type', 'data', 'uri', 'mimeType', 'resolution', 'processing']), 'unknown media field')
+      guard(DOCUMENT_MIMES.includes(mime), 'invalid document MIME type')
+      optionalEnum(field(item, 'resolution'), MEDIA_RESOLUTIONS, 'invalid media resolution')
+      documentProcessing(field(item, 'processing'))
+      return
+    default:
+      throw new Failure(22, 'invalid media type')
+  }
+}
+
+function optionalMedia(value: Json | undefined): void {
+  if (value === undefined) return
+  const items = W.array(value)
+  guard(items.length <= 128, 'too many media items')
+  for (const item of items) mediaItem(item)
+}
+
+function questionImages(value: Json | undefined): void {
+  if (value === undefined) return
+  const items = W.array(value)
+  guard(items.length <= 128, 'too many question images')
+  for (const image of items) {
+    const fields = W.object(image)
+    guard(W.only(fields, ['type', 'data', 'uri', 'mimeType', 'detail']), 'unknown question image field')
+    const t = field(image, 'type')
+    guard(t === undefined || (t.t === 'str' && t.v === 'image'), 'invalid image type')
+    const data = field(image, 'data')
+    const uri = field(image, 'uri')
+    guard((data !== undefined) !== (uri !== undefined), 'question image requires exactly one of data or uri')
+    if (data !== undefined) {
+      const raw = W.string(data)
+      guard(raw !== '' && base64(raw), 'invalid image base64')
+      const mime = W.string(W.need(image, 'mimeType'))
+      guard(IMAGE_MIMES.includes(mime), 'invalid image MIME type')
+    } else if (uri !== undefined) {
+      mediaUri(uri)
+      const mime = field(image, 'mimeType')
+      if (mime !== undefined) guard(IMAGE_MIMES.includes(W.string(mime)), 'invalid image MIME type')
+    }
+    optionalEnum(field(image, 'detail'), IMAGE_DETAILS, 'invalid image detail')
+  }
+}
+
 // Box (one bounding box in an image) is a TypeSafe Jev 1.14 type.
+// Score accepts 2..255 levels structurally; adapters with a 10-level cap enforce it in body().
 function questionKind(k: string, q: Json): void {
   if (k === 'boolean') return W.noulCriteria(field(q, 'criteria'))
   if (k === 'box') {
     if (field(q, 'criteria') !== undefined) throw new Failure(22, 'Box questions take no criteria')
+    return
+  }
+  if (k === 'score') {
+    const items = W.array(W.need(q, 'criteria'))
+    guard(items.length >= 2 && items.length <= 255 && items.every(W.description), 'invalid Score criteria')
     return
   }
   W.questionKind(k, q)
@@ -148,12 +384,13 @@ function questionKind(k: string, q: Json): void {
 
 function question(q: Json): void {
   const fields = W.object(q)
-  guard(W.only(fields, ['type', 'instructions', 'criteria']), 'unknown question field')
+  guard(W.only(fields, ['type', 'instructions', 'criteria', 'images']), 'unknown question field')
   guard(W.description(W.need(q, 'instructions')), 'invalid instructions')
   questionKind(kind(W.string(W.need(q, 'type'))), q)
+  questionImages(field(q, 'images'))
 }
 
-export const REQUEST_FIELDS = ['state', 'questions', 'images', 'model', 'provider', 'profile', 'api', 'endpoint', 'allowLocal', 'allowGenerated', 'providerOptions', 'temperature']
+export const REQUEST_FIELDS = ['state', 'questions', 'images', 'media', 'model', 'provider', 'profile', 'api', 'endpoint', 'allowLocal', 'allowGenerated', 'providerOptions', 'temperature']
 
 function checkRequest(value: Json): Json {
   unwrapResult(Codec.validateWithLimit(value, BYTES_MAX))
@@ -176,6 +413,7 @@ function checkRequest(value: Json): Json {
   optionalTemperature(field(value, 'temperature'))
   options(field(value, 'providerOptions'))
   optionalImages(field(value, 'images'))
+  optionalMedia(field(value, 'media'))
   return value
 }
 
@@ -194,19 +432,28 @@ function noOption(value: Json | undefined): void {
 const text = (value: Json): string => (value.t === 'str' ? value.v : unwrapResult(Codec.encodeWithLimit(value, BYTES_MAX)))
 
 function booleanWireKind(api: string): string {
-  if (api === 'system-one' || api === 'llama-system-one' || api === 'cloudflare') return 'noul'
+  if (api === 'system-one' || api === 'llama-system-one' || api === 'cloudflare' || api === 'gemini-decisions') return 'noul'
   if (api === 'openai-decisions') return 'predicate'
   return 'boolean'
 }
 
 const wireKind = (k: string, api: string): string => (k === 'boolean' ? booleanWireKind(api) : k)
 
+function noQuestionImages(fields: Member[], message = 'Per-question images are supported only by direct openai-decisions'): void {
+  for (const [, q] of fields) {
+    const imgs = field(q, 'images')
+    guard(imgs === undefined || W.array(imgs).length === 0, message)
+  }
+}
+
 function standardQuestions(fields: Member[], api: string): Member[] {
+  noQuestionImages(fields)
   return fields.map(([id, q]) => {
-    const typeText = W.string(W.need(q, 'type'))
+    const k = kind(W.string(W.need(q, 'type')))
+    if (k === 'score') guard(W.array(W.need(q, 'criteria')).length <= 10, 'invalid Score criteria')
     const instruction = W.need(q, 'instructions')
     const extras = optionalMember('criteria', field(q, 'criteria'))
-    return [id, jobj([['type', jstr(wireKind(kind(typeText), api))], ['instructions', instruction], ...extras])] as Member
+    return [id, jobj([['type', jstr(wireKind(k, api))], ['instructions', instruction], ...extras])] as Member
   })
 }
 
@@ -215,10 +462,12 @@ const choiceDescription = (value: Json): Member[] => (value.t === 'null' ? [] : 
 function openaiCriteria(k: string, q: Json): Member[] {
   if (k === 'choice') {
     const fields = W.object(W.need(q, 'criteria'))
+    guard(fields.length >= 2 && fields.length <= 255, 'OpenAI choice requires 2..255 options')
     return [['choices', jarr(fields.map(([id, d]) => jobj([['value', jstr(id)], ...choiceDescription(d)])))]]
   }
   if (k === 'score') {
     const items = W.array(W.need(q, 'criteria'))
+    guard(items.length >= 2 && items.length <= 10, 'invalid Score criteria')
     return [
       [
         'levels',
@@ -248,34 +497,87 @@ function openaiInstruction(instruction: Json, k: string, criteria: Json | undefi
   return text(instruction)
 }
 
-function openaiQuestions(fields: Member[]): Json[] {
-  return fields.map(([id, q]) => {
-    const k = kind(W.string(W.need(q, 'type')))
-    const instruction = W.need(q, 'instructions')
-    const instructions = openaiInstruction(instruction, k, field(q, 'criteria'))
-    const extra = openaiCriteria(k, q)
-    return jobj([['name', jstr(id)], ['type', jstr(wireKind(k, 'openai-decisions'))], ['instructions', jstr(instructions)], ...extra])
-  })
+function openaiImagePart(image: Json): Json {
+  const data = field(image, 'data')
+  const uri = field(image, 'uri')
+  const detail = field(image, 'detail')
+  let imageUrl: string
+  if (data !== undefined) {
+    const mime = W.string(W.need(image, 'mimeType'))
+    guard(IMAGE_MIMES.includes(mime), 'unsupported OpenAI image MIME')
+    imageUrl = `data:${mime};base64,${W.string(data)}`
+  } else {
+    imageUrl = W.string(W.need(image, 'uri'))
+  }
+  return jobj([['type', jstr('input_image')], ['image_url', jstr(imageUrl)], ...(detail === undefined ? [] : ([['detail', detail]] as Member[]))])
 }
 
 function imageParts(items: Json[]): Json[] {
-  return items.map((image) => {
-    const data = W.string(W.need(image, 'data'))
-    const mime = W.string(W.need(image, 'mimeType'))
-    return jobj([
-      ['type', jstr('input_image')],
-      ['image_url', jstr(`data:${mime};base64,${data}`)],
-    ])
+  return items.map(openaiImagePart)
+}
+
+function openaiQuestions(fields: Member[], allowQuestionImages: boolean): Json[] {
+  return fields.map(([id, q]) => {
+    const k = kind(W.string(W.need(q, 'type')))
+    const instruction = W.need(q, 'instructions')
+    const instructionsText = openaiInstruction(instruction, k, field(q, 'criteria'))
+    const qImgs = field(q, 'images')
+    const qImgItems = qImgs === undefined ? [] : W.array(qImgs)
+    guard(qImgItems.length === 0 || allowQuestionImages, 'Per-question images are supported only by direct openai-decisions')
+    const instructionsValue: Json =
+      qImgItems.length === 0
+        ? jstr(instructionsText)
+        : jarr([
+            jobj([
+              ['type', jstr('input_text')],
+              ['text', jstr(instructionsText)],
+            ]),
+            ...imageParts(qImgItems),
+          ])
+    const extra = openaiCriteria(k, q)
+    return jobj([['name', jstr(id)], ['type', jstr(wireKind(k, 'openai-decisions'))], ['instructions', instructionsValue], ...extra])
   })
 }
 
-function openaiInput(state: string, imgs: Json | undefined): Json {
-  if (imgs === undefined) return jstr(state)
-  const parts = imageParts(W.array(imgs))
+function openaiMediaParts(media: Json | undefined): Json[] {
+  if (media === undefined) return []
+  const items = W.array(media)
+  const out: Json[] = []
+  for (const item of items) {
+    guard(W.string(W.need(item, 'type')) === 'image', 'non-image media unsupported by decision API')
+    out.push(openaiImagePart(item))
+  }
+  return out
+}
+
+function openaiInput(state: Json, imgs: Json | undefined, media: Json | undefined, useInputJson: boolean): Json {
+  const mediaParts = openaiMediaParts(media)
+  const imgParts = imgs === undefined ? [] : imageParts(W.array(imgs))
+  const parts = [...imgParts, ...mediaParts]
+  if (useInputJson) {
+    const validJsonInput = state.t === 'obj' || (state.t === 'arr' && state.items.every((item) => item.t === 'obj'))
+    guard(validJsonInput, 'OpenAI inputJson requires state to be an object or array of objects')
+    unwrapResult(Codec.encodeWithLimit(state, 262144))
+    const content = jarr([
+      jobj([
+        ['type', jstr('input_json')],
+        ['data', state],
+      ]),
+      ...parts,
+    ])
+    return jarr([
+      jobj([
+        ['role', jstr('user')],
+        ['content', content],
+      ]),
+    ])
+  }
+  const stateText = text(state)
+  if (imgs === undefined && mediaParts.length === 0) return jstr(stateText)
   const content = jarr([
     jobj([
       ['type', jstr('input_text')],
-      ['text', jstr(state)],
+      ['text', jstr(stateText)],
     ]),
     ...parts,
   ])
@@ -285,6 +587,25 @@ function openaiInput(state: string, imgs: Json | undefined): Json {
       ['content', content],
     ]),
   ])
+}
+
+function combinedInlineImages(req: Json, allowWideMimes = false): Json | undefined {
+  const imgs = field(req, 'images')
+  const media = field(req, 'media')
+  const fromMedia: Json[] = []
+  if (media !== undefined) {
+    for (const item of W.array(media)) {
+      guard(W.string(W.need(item, 'type')) === 'image', 'non-image media unsupported by decision API')
+      guard(field(item, 'uri') === undefined, 'media URI unsupported by decision API')
+      if (!allowWideMimes) guard(IMAGE_MIMES.includes(W.string(W.need(item, 'mimeType'))), 'invalid image MIME type')
+      fromMedia.push(item)
+    }
+  }
+  if (imgs === undefined && fromMedia.length === 0) return undefined
+  const base = imgs === undefined ? [] : W.array(imgs)
+  const all = [...base, ...fromMedia]
+  guard(all.length <= 128, 'too many images')
+  return jarr(all)
 }
 
 function noImages(value: Json | undefined): void {
@@ -352,12 +673,12 @@ function clefBody(state: Json, qs: Member[], req: Json, model: string): string {
   guard(qs.length <= 64, 'Cloudflare question count limit')
   cloudflareQuestions(qs)
   const questions = standardQuestions(qs, 'cloudflare')
-  const imgs = flatImages(field(req, 'images'), 'content_type', 'Cloudflare')
+  const imgs = flatImages(combinedInlineImages(req), 'content_type', 'Cloudflare')
   return unwrapResult(Codec.encodeWithLimit(jobj([['model', jstr(selector)], ['state', state], ['questions', jobj(questions)], ...imgs]), 13631488))
 }
 
 function cloudflareWrapped(state: Json, qs: Member[], req: Json, model: string): string {
-  noImages(field(req, 'images'))
+  noImages(combinedInlineImages(req))
   noOption(field(req, 'providerOptions'))
   const questions = standardQuestions(qs, 'cloudflare')
   const input = jobj([
@@ -384,7 +705,7 @@ function cloudflareBody(state: Json, qs: Member[], req: Json, model: string): st
 function llamaBody(state: Json, qs: Member[], req: Json, model: string): string {
   noOption(field(req, 'providerOptions'))
   const questions = standardQuestions(qs, 'llama-system-one')
-  const v = field(req, 'images')
+  const v = combinedInlineImages(req)
   const imgs: Member[] =
     v === undefined
       ? []
@@ -429,17 +750,143 @@ function standardOptions(value: Json | undefined, provider: string, api: string)
   return [[standardOptionKey(provider, api), value]]
 }
 
-function openaiDirectOptions(value: Json | undefined): Member[] {
-  if (value === undefined) return []
+function openaiCacheOptions(value: Json | undefined): void {
+  if (value === undefined || value.t === 'null') return
   const fields = W.object(value)
-  guard(W.only(fields, ['safety_identifier']), 'unsupported OpenAI decision option')
-  const s = field(value, 'safety_identifier')
-  if (s !== undefined && s.t !== 'null') optionalString(s, 64)
-  return fields
+  guard(W.only(fields, ['mode', 'ttl']), 'unsupported OpenAI prompt_cache_options field')
+  const mode = field(value, 'mode')
+  if (mode !== undefined && mode.t !== 'null') optionalEnum(mode, ['implicit', 'explicit'], 'invalid OpenAI prompt_cache_options mode')
+  const ttl = field(value, 'ttl')
+  if (ttl !== undefined) optionalEnum(ttl, ['30m'], 'invalid OpenAI prompt_cache_options ttl')
 }
 
-const openaiOptions = (value: Json | undefined, provider: string): Member[] =>
-  provider === 'vercel-decisions' ? optionalMember('providerOptions', value) : openaiDirectOptions(value)
+function openaiDirectOptions(value: Json | undefined): {extras: Member[]; inputJson: boolean} {
+  if (value === undefined) return {extras: [], inputJson: false}
+  const fields = W.object(value)
+  guard(W.only(fields, ['safety_identifier', 'prompt_cache_key', 'prompt_cache_options', 'inputJson']), 'unsupported OpenAI decision option')
+  const s = field(value, 'safety_identifier')
+  if (s !== undefined && s.t !== 'null') optionalString(s, 128)
+  const k = field(value, 'prompt_cache_key')
+  if (k !== undefined && k.t !== 'null') optionalString(k, 64)
+  openaiCacheOptions(field(value, 'prompt_cache_options'))
+  const ij = field(value, 'inputJson')
+  optionalBool(ij)
+  return {extras: fields.filter(([name]) => name !== 'inputJson'), inputJson: ij !== undefined && ij.t === 'bool' && ij.v}
+}
+
+function openaiOptions(value: Json | undefined, provider: string): {extras: Member[]; inputJson: boolean} {
+  if (provider === 'vercel-decisions') return {extras: optionalMember('providerOptions', value), inputJson: false}
+  return openaiDirectOptions(value)
+}
+
+// Gemini Decisions API (/v1beta/decisions): native calibrated noul/choice/score + multimodal input.
+const geminiQuestionId = (id: string) => /^[A-Za-z0-9_-]{1,64}$/.test(id)
+const geminiChoiceKey = (key: string) =>
+  key !== '' && cpLength(key) <= 128 && stringCost(key, 512) !== null && clean(key) && !key.startsWith(' ') && !key.endsWith(' ') && !/[^\S ]/.test(key)
+
+function geminiNoulCriteria(value: Json | undefined): Member[] {
+  if (value === undefined) return []
+  const fields = W.object(value)
+  const mapped: Member[] = []
+  for (const [k, v] of fields) {
+    if (k === 'true') mapped.push(['true_description', jstr(text(v))])
+    else if (k === 'false') mapped.push(['false_description', jstr(text(v))])
+  }
+  return mapped.length === 0 ? [] : [['criteria', jobj(mapped)]]
+}
+
+function geminiQuestions(qs: Member[]): Member[] {
+  noQuestionImages(qs, 'Gemini question instructions are text-only')
+  return qs.map(([id, q]) => {
+    guard(geminiQuestionId(id), 'invalid Gemini question id')
+    const k = kind(W.string(W.need(q, 'type')))
+    const instrText = text(W.need(q, 'instructions'))
+    guard(instrText !== '', 'invalid Gemini instructions')
+    if (k === 'boolean') {
+      return [id, jobj([['type', jstr('noul')], ['instructions', jstr(instrText)], ...geminiNoulCriteria(field(q, 'criteria'))])] as Member
+    }
+    if (k === 'choice') {
+      const fields = W.object(W.need(q, 'criteria'))
+      guard(fields.length >= 2 && fields.length <= 255, 'Gemini choice requires 2..255 options')
+      const mapped: Member[] = fields.map(([opt, desc]) => {
+        guard(geminiChoiceKey(opt), 'invalid Gemini choice key')
+        return [opt, desc.t === 'null' ? jstr('') : jstr(text(desc))] as Member
+      })
+      return [id, jobj([['type', jstr('choice')], ['instructions', jstr(instrText)], ['criteria', jobj(mapped)]])] as Member
+    }
+    if (k === 'score') {
+      const items = W.array(W.need(q, 'criteria'))
+      guard(items.length >= 2 && items.length <= 255, 'Gemini score requires 2..255 levels')
+      const mapped = items.map((item) => {
+        const s = text(item)
+        guard(s !== '', 'Gemini score level must not be empty')
+        return jstr(s)
+      })
+      return [id, jobj([['type', jstr('score')], ['instructions', jstr(instrText)], ['criteria', jarr(mapped)]])] as Member
+    }
+    throw new Failure(22, 'unsupported Gemini question type')
+  })
+}
+
+function geminiMediaBlock(item: Json): Json {
+  const t = field(item, 'type')
+  const kindText = t === undefined ? 'image' : W.string(t)
+  const data = field(item, 'data')
+  const uri = field(item, 'uri')
+  const mime = W.need(item, 'mimeType')
+  const base: Member[] = [
+    ['type', jstr(kindText)],
+    ...(data !== undefined ? ([['data', data]] as Member[]) : []),
+    ...(uri !== undefined ? ([['uri', uri]] as Member[]) : []),
+    ['mime_type', mime],
+  ]
+  if (kindText === 'image') return jobj([...base, ...optionalMember('resolution', field(item, 'resolution'))])
+  if (kindText === 'audio') {
+    return jobj([
+      ...base,
+      ...optionalMember('channels', field(item, 'channels')),
+      ...optionalMember('sample_rate', field(item, 'sampleRate')),
+      ...optionalMember('processing', field(item, 'processing')),
+    ])
+  }
+  if (kindText === 'video') {
+    return jobj([
+      ...base,
+      ...optionalMember('resolution', field(item, 'resolution')),
+      ...optionalMember('processing', field(item, 'processing')),
+      ...optionalMember('name', field(item, 'name')),
+    ])
+  }
+  return jobj([...base, ...optionalMember('resolution', field(item, 'resolution')), ...optionalMember('processing', field(item, 'processing'))])
+}
+
+function geminiInput(state: Json, imgs: Json | undefined, media: Json | undefined): Json {
+  const blocks: Json[] = []
+  if (imgs !== undefined) for (const img of W.array(imgs)) blocks.push(geminiMediaBlock(img))
+  if (media !== undefined) for (const item of W.array(media)) blocks.push(geminiMediaBlock(item))
+  const stateText = text(state)
+  if (blocks.length === 0) {
+    guard(stateText !== '', 'Gemini input must not be empty')
+    return jstr(stateText)
+  }
+  const textBlocks: Json[] =
+    stateText === ''
+      ? []
+      : [
+          jobj([
+            ['type', jstr('text')],
+            ['text', jstr(stateText)],
+          ]),
+        ]
+  return jarr([...textBlocks, ...blocks])
+}
+
+function geminiBody(state: Json, qs: Member[], req: Json, model: string): string {
+  noOption(field(req, 'providerOptions'))
+  const input = geminiInput(state, field(req, 'images'), field(req, 'media'))
+  const questions = geminiQuestions(qs)
+  return unwrapResult(Codec.encodeWithLimit(jobj([['model', jstr(model)], ['input', input], ['questions', jobj(questions)]]), BYTES_MAX))
+}
 
 function typesafeFormat(mime: string): string {
   if (mime === 'image/png') return 'png'
@@ -496,17 +943,18 @@ function systemOneImages(value: Json | undefined, qs: Member[], provider: string
 function nativeBodyFor(state: Json, qs: Member[], req: Json, api: string, model: string): string {
   if (api === 'cloudflare') return cloudflareBody(state, qs, req, model)
   if (api === 'llama-system-one') return llamaBody(state, qs, req, model)
+  if (api === 'gemini-decisions') return geminiBody(state, qs, req, model)
   if (api === 'openai-decisions') {
-    const extras = openaiOptions(field(req, 'providerOptions'), providerName(field(req, 'provider')))
-    const stateText = text(state)
-    const input = openaiInput(stateText, field(req, 'images'))
-    const questions = openaiQuestions(qs)
+    const provider = providerName(field(req, 'provider'))
+    const {extras, inputJson} = openaiOptions(field(req, 'providerOptions'), provider)
+    const input = openaiInput(state, field(req, 'images'), field(req, 'media'), inputJson)
+    const questions = openaiQuestions(qs, provider !== 'vercel-decisions')
     return unwrapResult(Codec.encodeWithLimit(jobj([['model', jstr(model)], ['input', input], ['questions', jarr(questions)], ...extras]), BYTES_MAX))
   }
   guard(['system-one', 'vercel-evaluate'].includes(api), 'unsupported decision API')
   const provider = api === 'system-one' ? providerName(field(req, 'provider')) : ''
   const subq = provider === 'subq'
-  const imgs = systemOneImages(field(req, 'images'), qs, provider)
+  const imgs = systemOneImages(combinedInlineImages(req), qs, provider)
   const questions = standardQuestions(qs, api)
   const extras: Member[] = [['model', jstr(model)], ...standardOptions(field(req, 'providerOptions'), providerName(field(req, 'provider')), api)]
   return unwrapResult(Codec.encodeWithLimit(jobj([['state', state], ['questions', jobj(questions)], ...extras, ...imgs]), subq ? 13631488 : BYTES_MAX))
@@ -527,11 +975,21 @@ function generatedOptions(value: Json | undefined, temperature: Json | undefined
   return jobj([['temperature', temperature], ...fields])
 }
 
+function stripGeneratedImage(image: Json): Json {
+  return jobj([
+    ...optionalMember('type', field(image, 'type')),
+    ['data', W.need(image, 'data')],
+    ['mimeType', W.need(image, 'mimeType')],
+  ])
+}
+
 function generatedBody(req: Json, api: string, model: string): string {
   const state = W.need(req, 'state')
   const qs = W.need(req, 'questions')
+  noQuestionImages(W.object(qs))
   const opts = generatedOptions(field(req, 'providerOptions'), field(req, 'temperature'), api)
-  const imgs = optionalMember('images', field(req, 'images'))
+  const combined = combinedInlineImages(req, api === 'google')
+  const imgs: Member[] = combined === undefined ? [] : [['images', jarr(W.array(combined).map(stripGeneratedImage))]]
   const projected = jobj([['state', state], ['questions', qs], ['model', jstr(model)], ['providerOptions', opts], ...imgs])
   return unwrapResult(Generated.body(projected, api, model))
 }
@@ -570,7 +1028,10 @@ export const TYPESAFE_LONG_CONTEXT = 'TypeSafe-Danger-Zone-Long-Context: true'
 // opt-in headers; sending images or asking for long context is the opt-in.
 export function headers(req: Json, provider: string, api: string): string[] {
   if (!typesafeRoute(provider, api)) return []
-  return [...(nonempty(field(req, 'images')) ? [TYPESAFE_IMAGES] : []), ...(flag(field(req, 'providerOptions'), 'longContext') ? [TYPESAFE_LONG_CONTEXT] : [])]
+  return [
+    ...(nonempty(field(req, 'images')) || nonempty(field(req, 'media')) ? [TYPESAFE_IMAGES] : []),
+    ...(flag(field(req, 'providerOptions'), 'longContext') ? [TYPESAFE_LONG_CONTEXT] : []),
+  ]
 }
 
 // ---- Usage -------------------------------------------------------------------------
@@ -615,12 +1076,47 @@ function cloudflareResult(value: Json): Json {
   return cloudflareNested(result, field(result, 'state'))
 }
 
+function countAdd(a: bigint, b: bigint): bigint {
+  guard(a <= (W.NAT_MAX > b ? W.NAT_MAX - b : 0n), 'usage overflow')
+  return a + b
+}
+
+function geminiUsageOf(u: Json | undefined): {counts: Counts; inputJson: Json; outputJson: Json} {
+  if (u === undefined || u.t === 'null') return {counts: null, inputJson: NULL, outputJson: NULL}
+  W.object(u)
+  const rawInput = field(u, 'total_input_tokens')
+  const rawOutput = field(u, 'total_output_tokens')
+  const i = count(rawInput)
+  const oRaw = count(rawOutput)
+  const thought = count(field(u, 'total_thought_tokens'))
+  const tool = count(field(u, 'total_tool_use_tokens'))
+  const total = count(field(u, 'total_tokens'))
+  guard(tool === null || tool === 0n, 'indeterminate Gemini tool usage')
+  // Gemini Decision models produce 0 output tokens; proto3 JSON may omit zero-valued fields.
+  const inferredZero = i !== null && oRaw === null && (thought === null || thought === 0n) && (total === null || total === i)
+  const baseOut = inferredZero ? 0n : oRaw
+  const o = baseOut === null ? null : thought === null ? baseOut : countAdd(baseOut, thought)
+  if (total !== null) {
+    if (i === null || o === null) throw new Failure(22, 'indeterminate Gemini usage total')
+    guard(countAdd(i, o) === total, 'conflicting Gemini usage total')
+  }
+  const outputJson =
+    thought !== null && o !== null
+      ? jnum(o.toString())
+      : inferredZero
+        ? jnum('0')
+        : nullDefault(rawOutput)
+  return {counts: i !== null && o !== null ? [i, o] : null, inputJson: nullDefault(rawInput), outputJson}
+}
+
 function rawCounts(value: Json, api: string): Counts {
   switch (api) {
     case 'cloudflare':
       return maybeUsageOf(field(cloudflareResult(value), 'usage'), 'input_tokens', 'output_tokens')
     case 'vercel-evaluate':
       return maybeUsageOf(field(value, 'usage'), 'inputTokens', 'outputTokens')
+    case 'gemini-decisions':
+      return geminiUsageOf(field(value, 'usage')).counts
     case 'google':
     case 'anthropic':
       return usageCounts(unwrapResult(Generated.rawUsage(value, api)), 'input_tokens', 'output_tokens')
@@ -658,8 +1154,17 @@ function normalizedUsage(value: Json | undefined, i: string, o: string): Json {
   ])
 }
 
-const responseUsage = (value: Json, api: string): Json =>
-  api === 'vercel-evaluate' ? normalizedUsage(field(value, 'usage'), 'inputTokens', 'outputTokens') : normalizedUsage(field(value, 'usage'), 'input_tokens', 'output_tokens')
+function responseUsage(value: Json, api: string): Json {
+  if (api === 'vercel-evaluate') return normalizedUsage(field(value, 'usage'), 'inputTokens', 'outputTokens')
+  if (api === 'gemini-decisions') {
+    const u = geminiUsageOf(field(value, 'usage'))
+    return jobj([
+      ['input_tokens', u.inputJson],
+      ['output_tokens', u.outputJson],
+    ])
+  }
+  return normalizedUsage(field(value, 'usage'), 'input_tokens', 'output_tokens')
+}
 
 // ---- Replies -----------------------------------------------------------------------
 
@@ -676,6 +1181,7 @@ function unwrap(value: Json, api: string): Json {
     case 'system-one':
     case 'llama-system-one':
     case 'openai-decisions':
+    case 'gemini-decisions':
     case 'vercel-evaluate':
       return value
     default:
@@ -775,7 +1281,8 @@ function answerKind(k: string, q: Json, a: Json, actual: string, api: string): J
     }
     case 'box': {
       const edges = boxEdges(W.need(a, 'box'))
-      return jobj([['type', jstr('box')], ['box', edges], ...confidence(field(a, 'confidence'))])
+      const c = field(a, 'confidence')
+      return jobj([['type', jstr('box')], ['box', edges], ...(c === undefined || c.t === 'null' ? [] : confidence(c))])
     }
     default:
       throw new Failure(22, 'unknown answer type')
@@ -818,6 +1325,25 @@ function withRefusal(actual: Json, qs: Member[], refusal: Json | undefined, api:
   )
 }
 
+function geminiFeedbackRefusal(value: Json, qs: Member[]): Json | undefined {
+  const feedback = field(value, 'prompt_feedback')
+  if (feedback === undefined || feedback.t === 'null') return undefined
+  W.object(feedback)
+  const reason = field(feedback, 'block_reason')
+  if (reason === undefined || reason.t === 'null') return undefined
+  guard(W.string(reason) !== '', 'empty Gemini block reason')
+  const msg = field(feedback, 'block_reason_message')
+  const extra: Member[] = msg === undefined || msg.t === 'null' ? [] : [['message', jstr(W.string(msg))]]
+  const actual = field(value, 'answers')
+  guard(actual === undefined || W.object(actual).length === 0, 'ambiguous global refusal')
+  return jobj(
+    qs.map(([id]) => [
+      id,
+      jobj([['type', jstr('refusal')], ['reason', reason], ...extra]),
+    ]),
+  )
+}
+
 // DecisionWire.reply: the provider's text as a normalized, lossless reply.
 export const reply = (text: string, req: Json, provider: string, api: string, model: string): Result<Json> =>
   attempt(() => {
@@ -828,7 +1354,9 @@ export const reply = (text: string, req: Json, provider: string, api: string, mo
     const usage = responseUsage(value, api)
     const returnedModel = responseModel(field(value, 'model'), model)
     const qfields = W.object(W.need(checked, 'questions'))
-    const actual = withRefusal(W.need(value, 'answers'), qfields, field(value, 'refusal'), api)
+    const actual =
+      (api === 'gemini-decisions' ? geminiFeedbackRefusal(value, qfields) : undefined) ??
+      withRefusal(W.need(value, 'answers'), qfields, field(value, 'refusal'), api)
     const afields = W.object(actual)
     guard(qfields.length === afields.length, 'answer key count mismatch')
     const safe: Member[] = qfields.map(([id, q]) => [id, answer(q, W.need(actual, id), api)])

@@ -1,5 +1,14 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.10.0
+
+- **Gemini Decisions (`provider: "gemini"`, `api: "gemini-decisions"`)**: native support for Google's `gemini-decision-1` endpoint (`POST https://generativelanguage.googleapis.com/v1beta/decisions`) with `x-goog-api-key` auth (`GEMINI_API_KEY`, fallback `GOOGLE_API_KEY`), calibrated `noul`/`choice`/`score` (2..255 levels), `prompt_feedback` refusal expansion, and zero-output token usage accounting (`total_input_tokens` / `total_output_tokens`). Aliases `gemini-decisions` and `google-decisions` canonicalize to `gemini`; `google` remains the generated `generateContent` preset (`allowGenerated: true`).
+- **Multimodal `media` input (feature `decision-media`)**: additive `media` array supporting `image`, `audio`, `video`, and `document` blocks (inline base64 `data` or HTTPS `uri`, `resolution`, `processing`, `channels`, `sampleRate`, `name`) for `gemini-decisions`, plus image `media` URIs and `detail` (`low`/`high`/`auto`/`original`) for direct `openai-decisions`.
+- **OpenAI Decisions GA (`gpt-6-luna`)**: added `providerOptions` for `prompt_cache_key` (up to 64 chars), `prompt_cache_options` (`mode`, `ttl`), opt-in `inputJson` (`input_json` state parts), raised `safety_identifier` limit to 128 chars, per-question `images`, image `detail`, and enforced the 2-option minimum on `choice` questions.
+- **TypeSafe Jev 1.14**: fixed `box` answers when TypeSafe returns `"confidence": null`, and allowed `media` image items with `ref` alongside `images`.
+- Appended `gemini-decisions` and `decision-media` to `capabilities.features` (protocol 2, store format 1, and all legacy `jev` behavior unchanged).
+- Updated `gdp-wired` and `gdp-wired-cli` to `0.66.0` and re-proved all pure-core laws (`bun run laws`).
+
 ## Changes in 0.9.1
 
 - Updated `gdp-wired` and `gdp-wired-cli` to `0.64.0` and re-proved all 303 pure-core laws (`bun run laws`).

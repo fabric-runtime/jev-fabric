@@ -38,12 +38,17 @@ function boolOption(value: Json | undefined): boolean {
   throw new Failure(22, 'Decision opt-in must be a boolean')
 }
 
-export const canonical = (provider: string): string => (provider === 'vercel-ai-gateway' ? 'vercel' : provider)
+export const canonical = (provider: string): string =>
+  provider === 'vercel-ai-gateway'
+    ? 'vercel'
+    : provider === 'gemini-decisions' || provider === 'google-decisions'
+      ? 'gemini'
+      : provider
 
-export const APIS = ['system-one', 'cloudflare', 'openai-decisions', 'vercel-evaluate', 'llama-cpp', 'llama-system-one', 'anthropic', 'google']
+export const APIS = ['system-one', 'cloudflare', 'openai-decisions', 'gemini-decisions', 'vercel-evaluate', 'llama-cpp', 'llama-system-one', 'anthropic', 'google']
 const apiValid = (api: string) => APIS.includes(api)
 
-export const authFor = (api: string): string => (api === 'anthropic' ? 'anthropic' : api === 'google' ? 'google' : 'bearer')
+export const authFor = (api: string): string => (api === 'anthropic' ? 'anthropic' : api === 'google' || api === 'gemini-decisions' ? 'google' : 'bearer')
 
 const s = (provider: string, api: string, endpoint: string, model: string, keyEnv: string, auth: string): Settings => ({provider, api, endpoint, model, keyEnv, auth, allowLocal: false})
 
@@ -56,6 +61,7 @@ export const PRESETS: readonly Settings[] = [
   s('vercel-evaluate', 'vercel-evaluate', 'https://ai-gateway.vercel.sh/v1/evaluate', 'typesafe-ai/jev', 'AI_GATEWAY_API_KEY', 'bearer'),
   s('vercel-decisions', 'openai-decisions', 'https://ai-gateway.vercel.sh/v1/decisions', 'openai/gpt-6-luna-decisions', 'AI_GATEWAY_API_KEY', 'bearer'),
   s('openai', 'openai-decisions', 'https://api.openai.com/v1/decisions', 'gpt-6-luna', 'OPENAI_API_KEY', 'bearer'),
+  s('gemini', 'gemini-decisions', 'https://generativelanguage.googleapis.com/v1beta/decisions', 'gemini-decision-1', 'GEMINI_API_KEY', 'google'),
   s('cloudflare-workers-ai', 'cloudflare', '', 'typesafe/jev', 'CLOUDFLARE_API_TOKEN', 'bearer'),
   s('opencode', 'system-one', 'https://opencode.ai/zen/v1/systemone', 'jev-1.13', 'OPENCODE_API_KEY', 'bearer'),
   s('llama.cpp', 'llama-cpp', 'http://127.0.0.1:8080', 'local', 'LLAMA_API_KEY', 'bearer'),
@@ -112,6 +118,29 @@ function imagesPresent(value: Json | undefined): boolean {
   throw new Failure(22, 'Decision images must be an array')
 }
 
+function mediaPresent(value: Json | undefined): {hasImage: boolean; hasNonImage: boolean} {
+  if (value === undefined) return {hasImage: false, hasNonImage: false}
+  if (value.t !== 'arr') throw new Failure(22, 'Decision media must be an array')
+  let hasImage = false
+  let hasNonImage = false
+  for (const item of value.items) {
+    const t = item.t === 'obj' ? field(item, 'type') : undefined
+    if (t !== undefined && t.t === 'str' && t.v === 'image') hasImage = true
+    else hasNonImage = true
+  }
+  return {hasImage, hasNonImage}
+}
+
+function questionImagesPresent(value: Json | undefined): boolean {
+  if (value === undefined || value.t !== 'obj') return false
+  for (const [, q] of value.fields) {
+    if (q.t !== 'obj') continue
+    const imgs = field(q, 'images')
+    if (imgs !== undefined && imgs.t === 'arr' && imgs.items.length > 0) return true
+  }
+  return false
+}
+
 // Capabilities of the implemented adapters, never guessed from model IDs.
 export function imageCapable(provider: string, api: string, model: string): boolean {
   return (
@@ -119,6 +148,7 @@ export function imageCapable(provider: string, api: string, model: string): bool
     api === 'llama-system-one' ||
     (api === 'system-one' && (provider === 'subq' || provider === 'typesafe')) ||
     (api === 'openai-decisions' && provider !== 'vercel-decisions') ||
+    api === 'gemini-decisions' ||
     api === 'anthropic' ||
     api === 'google'
   )
@@ -173,7 +203,10 @@ function configure(request: Json, settings: Settings, modelEnv: string, endpoint
   guard(!(api === 'llama-cpp' || api === 'llama-system-one') || allowLocal, 'Local decision APIs require allowLocal:true')
   guard(!(api === 'anthropic' || api === 'google') || allowGenerated, 'Generated decisions require allowGenerated:true')
   const images = imagesPresent(field(request, 'images'))
-  guard(!images || (imageCapable(provider, api, selectedModel) && !vercelEndpoint(selectedEndpoint)), 'Images are unsupported by this decision transport')
+  const media = mediaPresent(field(request, 'media'))
+  guard(!(images || media.hasImage) || (imageCapable(provider, api, selectedModel) && !vercelEndpoint(selectedEndpoint)), 'Images are unsupported by this decision transport')
+  guard(!media.hasNonImage || api === 'gemini-decisions', 'Audio, video and document media are supported only by gemini-decisions')
+  guard(!questionImagesPresent(field(request, 'questions')) || (api === 'openai-decisions' && provider !== 'vercel-decisions' && !vercelEndpoint(selectedEndpoint)), 'Per-question images are supported only by direct openai-decisions')
   temperature(field(request, 'temperature'), api)
   providerOptions(field(request, 'providerOptions'), provider, api)
   return {provider, api, endpoint: selectedEndpoint, model: selectedModel, keyEnv, auth: authFor(api), allowLocal}
@@ -201,7 +234,7 @@ function discoveryEndpoint(provider: string, endpoint: string, model: string): s
 
 function imageSupport(provider: string, api: string): string {
   if (provider === 'custom' || api === 'cloudflare' || api === 'llama-system-one') return 'model-dependent'
-  if (provider === 'openai' || provider === 'subq' || provider === 'typesafe' || api === 'anthropic' || api === 'google') return 'supported'
+  if (provider === 'openai' || provider === 'subq' || provider === 'typesafe' || api === 'gemini-decisions' || api === 'anthropic' || api === 'google') return 'supported'
   return 'unsupported'
 }
 

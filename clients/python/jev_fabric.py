@@ -93,7 +93,7 @@ class _ResolutionRequired(TypedDict):
 class DecisionResolution(_ResolutionRequired, total=False):
     profile: str
 
-_DECISION_APIS = {"system-one", "cloudflare", "openai-decisions", "vercel-evaluate", "llama-cpp", "llama-system-one", "anthropic", "google"}
+_DECISION_APIS = {"system-one", "cloudflare", "openai-decisions", "gemini-decisions", "vercel-evaluate", "llama-cpp", "llama-system-one", "anthropic", "google"}
 _TARGET_FIELDS = {"provider", "api", "model", "endpoint", "allowLocal", "allowGenerated", "providerOptions", "temperature"}
 _CONFIG_ERROR = "Invalid decision target/profile: expected non-secret, finite JSON with only supported fields"
 
@@ -257,7 +257,7 @@ class DecisionTargetView:
 
     def _prepare(self, evidence: Json) -> Any:
         request = _clone_json(evidence)
-        _object_fields(request, {"state", "questions", "images"})
+        _object_fields(request, {"state", "questions", "images", "media"})
         resolution = None
         if isinstance(self.__target, str):
             # Hold the lock through offline preflight. Publish only a validated,

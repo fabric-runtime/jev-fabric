@@ -24,11 +24,12 @@ function config(request: object | string = {}, provider = '', model = '', endpoi
 }
 const account = '0123456789abcdef0123456789abcdef';
 
-test('canonical presets, verified defaults and pure 14-provider discovery', () => {
+test('canonical presets, verified defaults and pure 15-provider discovery', () => {
   const providers = JSON.parse(run(['providers']));
-  expect(providers).toHaveLength(14);
-  expect(new Set(providers.map((p: any) => p.provider)).size).toBe(14);
+  expect(providers).toHaveLength(15);
+  expect(new Set(providers.map((p: any) => p.provider)).size).toBe(15);
   expect(providers.some((p: any) => p.provider === 'vercel-ai-gateway')).toBe(false);
+  expect(providers.some((p: any) => p.provider === 'gemini-decisions')).toBe(false);
   for (const p of providers) {
     expect(Object.keys(p).sort()).toEqual(['api', 'credentialEnv', 'defaultModel', 'endpoint', 'generated', 'imageSupport', 'provider'].sort());
     expect(['supported', 'model-dependent', 'unsupported']).toContain(p.imageSupport);
@@ -44,6 +45,17 @@ test('canonical presets, verified defaults and pure 14-provider discovery', () =
   expect(config({}, 'vercel-evaluate').endpoint).toBe('https://ai-gateway.vercel.sh/v1/evaluate');
   expect(config({}, 'vercel-decisions').model).toBe('openai/gpt-6-luna-decisions');
   expect(config({}, 'openai').model).toBe('gpt-6-luna');
+  expect(config({}, 'gemini')).toMatchObject({
+    provider: 'gemini',
+    api: 'gemini-decisions',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+    model: 'gemini-decision-1',
+    key_env: 'GEMINI_API_KEY',
+    auth: 'google',
+  });
+  expect(providers.find((p: any) => p.provider === 'gemini')).toMatchObject({ imageSupport: 'supported', generated: false });
+  expect(config({ provider: 'gemini-decisions' }).provider).toBe('gemini');
+  expect(config({ provider: 'google-decisions' }).provider).toBe('gemini');
   expect(config({}, 'opencode').model).toBe('jev-1.13');
   expect(config({}, 'openrouter').model).toBe('~typesafe/jev-latest');
   expect(config({}, 'subq')).toMatchObject({ api: 'system-one', endpoint: 'https://api.subq.ai/v1/systemone', model: 'subq-snap-preview', key_env: 'SUBQ_API_KEY', auth: 'bearer' });
@@ -90,6 +102,13 @@ test('invalid config fails purely rather than falling back or discarding capabil
     { provider: 'anthropic', allowGenerated: true, temperature: 0.5 },
     { endpoint: 'http://example.com', allowLocal: true },
     { provider: 'custom', api: 'openai-decisions', endpoint: 'https://AI-GATEWAY.VERCEL.SH/v1/decisions', model: 'vision', images: ['x'] },
+    { provider: 'gemini', providerOptions: {} },
+    { provider: 'gemini', temperature: 0.5 },
+    { provider: 'openai', media: [{ type: 'audio', uri: 'https://example.com/a.wav', mimeType: 'audio/wav' }] },
+    { provider: 'typesafe', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] },
+    { provider: 'openrouter', media: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] },
+    { provider: 'gemini', questions: { q: { type: 'boolean', instructions: 'x', images: [{ data: 'AA==', mimeType: 'image/png' }] } } },
+    { provider: 'vercel-decisions', questions: { q: { type: 'boolean', instructions: 'x', images: [{ data: 'AA==', mimeType: 'image/png' }] } } },
     '{"provider":"typesafe","provider":"openai"}',
   ];
   for (const input of invalid) expect(config(input), JSON.stringify(input)).toMatch(/^error:/);
@@ -104,6 +123,10 @@ test('implemented image and optional-field capabilities are accepted', () => {
     { provider: 'llama.cpp', allowLocal: true, temperature: 0.5 },
     { provider: 'openrouter', providerOptions: {} }, { provider: 'vercel-evaluate', providerOptions: {} },
     { provider: 'openai', providerOptions: { safety_identifier: 'test' } },
+    { provider: 'openai', media: [{ type: 'image', uri: 'https://example.com/a.png', mimeType: 'image/png' }] },
+    { provider: 'openai', questions: { q: { type: 'boolean', instructions: 'x', images: [{ data: 'AA==', mimeType: 'image/png' }] } } },
+    { provider: 'gemini', images: ['x'] },
+    { provider: 'gemini', media: [{ type: 'audio', uri: 'https://example.com/a.wav', mimeType: 'audio/wav' }] },
     { endpoint: 'http://127.0.0.1:8080/path', allowLocal: true },
   ];
   for (const input of valid) expect(typeof config(input), JSON.stringify(input)).toBe('object');

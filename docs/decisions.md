@@ -79,30 +79,38 @@ try {
   arrays or objects, not scalar numbers/booleans/null. Nested JSON is retained;
   text-only wire slots receive JSON serialization, not string coercion.
 - There are 1..128 questions with nonempty, printable IDs of at most 128 Unicode
-  scalars. `choice.criteria` has 1..255 named options; descriptions may also be
-  null. `score.criteria` has 2..10 described levels; scores may be fractional,
-  from zero through the last index. Boolean aliases are `boolean`, `bool`,
-  `noul`, `predicate`; optional criteria describe `true` and/or `false`.
+  scalars (Gemini Decisions and OpenAI Decisions support more natively, while
+  `jev-fabric`'s bounded request cap stays 128). `choice.criteria` has 1..255
+  named options; descriptions may also be null. `score.criteria` has 2..255
+  described levels structurally (non-Gemini adapters cap at 10 levels); scores
+  may be fractional, from zero through the last index. Boolean aliases are
+  `boolean`, `bool`, `noul`, `predicate`; optional criteria describe `true`
+  and/or `false`.
 - `box` asks TypeSafe for one bounding box around what `instructions` names in
-  an image of the request (see [Images](#images)). It takes no criteria. Other
-  adapters reject it. TypeSafe answers it with Jev 1.14 (`jev-preview` or
-  `jev-1.14.0`, and `jev-latest` once TypeSafe moves the alias); 1.13 refuses it.
-- Optional fields: `images`, `profile`, `provider`, `api`, `model`, `endpoint`, `allowLocal`,
-  `allowGenerated`, `providerOptions`, `temperature`. Unknown request/question
+  an image of the request (see [Images and multimodal media](#images)). It takes no criteria. Other
+  adapters reject it. TypeSafe answers it with Jev 1.14 (`jev-latest` /
+  `jev-1.14.0`); 1.13 refuses it.
+- Optional fields: `images`, `media`, `profile`, `provider`, `api`, `model`, `endpoint`, `allowLocal`,
+  `allowGenerated`, `providerOptions`, `temperature`. Questions on direct
+  `openai-decisions` also accept an optional `images` array. Unknown request/question
   fields and duplicate JSON keys are rejected.
 - Adapter caps can be narrower: Cloudflare Clef/Flash accepts at most 64
   questions, IDs matching `[A-Za-z0-9_.-]` (1..100 characters), and choices with
-  at least two options. Anthropic accepts 16 questions because each consumes an
-  answer/refusal union; Google accepts 128. Local chat readouts accept 64
-  questions and 2..62 choice options. These are implementation limits, not a
-  promise of every vendor's full schema.
+  at least two options. Direct OpenAI `openai-decisions` requires at least two
+  options per choice and 2..10 score levels. Gemini `gemini-decisions` requires
+  question IDs matching `[A-Za-z0-9_-]{1,64}`, choices with 2..255 options
+  (keys 1..128 scalars / ≤512 UTF-8 bytes, no leading/trailing/non-ASCII spaces),
+  and 2..255 non-empty score levels. Anthropic accepts 16 questions because each
+  consumes an answer/refusal union; Google `generateContent` accepts 128. Local
+  chat readouts accept 64 questions and 2..62 choice options. These are
+  implementation limits, not a promise of every vendor's full schema.
 
 ## Registered presets and routing
 
 Discovery lists **registered preset definitions**, not live service models,
 credential availability or verified account access. Defaults below come from
 [`src/decision/config.ts`](../src/decision/config.ts); a model name is not proof
-that it exists or is enabled on your account. Discovery returns an array of 14
+that it exists or is enabled on your account. Discovery returns an array of 15
 objects with `provider`, `api`, `defaultModel`, `endpoint`, `credentialEnv`,
 `imageSupport` (`supported`, `unsupported`, `model-dependent`) and `generated`.
 `custom` has empty defaults; Cloudflare's endpoint contains an account placeholder.
@@ -117,6 +125,7 @@ Image support describes the adapter, not every model behind it.
 | `vercel-evaluate` | `vercel-evaluate` | `typesafe-ai/jev` | `https://ai-gateway.vercel.sh/v1/evaluate` | `AI_GATEWAY_API_KEY` |
 | `vercel-decisions` | `openai-decisions` | `openai/gpt-6-luna-decisions` | `https://ai-gateway.vercel.sh/v1/decisions` | `AI_GATEWAY_API_KEY` |
 | `openai` | `openai-decisions` | `gpt-6-luna` | `https://api.openai.com/v1/decisions` | `OPENAI_API_KEY` |
+| `gemini` | `gemini-decisions` | `gemini-decision-1` | `https://generativelanguage.googleapis.com/v1beta/decisions` | `GEMINI_API_KEY`, fallback `GOOGLE_API_KEY` |
 | `cloudflare-workers-ai` | `cloudflare` | `typesafe/jev` | `https://api.cloudflare.com/client/v4/accounts/{account}/ai/run` | `CLOUDFLARE_API_TOKEN`, fallback `CLOUDFLARE_API_KEY` |
 | `opencode` | `system-one` | `jev-1.13` | `https://opencode.ai/zen/v1/systemone` | `OPENCODE_API_KEY` |
 | `llama.cpp` | `llama-cpp` | `local` | `http://127.0.0.1:8080` (server root) | `LLAMA_API_KEY` |
@@ -129,7 +138,11 @@ OpenRouter's `~typesafe/jev-latest` follows the newest Jev, as TypeSafe's own
 `jev-latest` does. OpenCode serves only `jev-1.13` (and `jev-1.13-free`), with no
 such alias, so its default stays pinned; pass `--model` when it adds another.
 
-`vercel-ai-gateway` aliases `vercel`. An explicit `profile` selects a trusted
+`vercel-ai-gateway` aliases `vercel`, and `gemini-decisions` / `google-decisions`
+alias `gemini`. Note that `gemini` calls the native Gemini Decisions API
+(`gemini-decision-1`, calibrated probabilities, zero output tokens, no
+`allowGenerated` opt-in), whereas `google` remains the generated `generateContent`
+preset (`allowGenerated: true`). An explicit `profile` selects a trusted
 named target; an explicit `provider` without a profile selects a fresh target
 and does not inherit another target's ambient model or endpoint. Otherwise,
 profile defaults and `DECISION_PROVIDER`, `DECISION_MODEL`, `DECISION_ENDPOINT`
@@ -172,13 +185,16 @@ For example, merge either routing fragment with `state` and `questions`:
 
 Gateway fallback is an **explicit provider option**, not an HTTP retry by this
 client, and may bill multiple stages. Consult the gateway's routing contract.
-Direct OpenAI accepts only `providerOptions.safety_identifier` (null or a
-nonempty printable string up to 64 scalars), forwarded as a top-level body
-field. TypeSafe accepts only `providerOptions.longContext` (boolean), sent as
+Direct OpenAI accepts `providerOptions.safety_identifier` (null or a nonempty
+printable string up to 128 scalars), `prompt_cache_key` (null or up to 64
+scalars), `prompt_cache_options` (null or `{mode?: "implicit"|"explicit"|null, ttl?: "30m"}`),
+all forwarded as top-level body fields, plus opt-in `inputJson: true` (sends an
+object or array-of-objects `state` as an OpenAI `input_json` part up to 256 KiB).
+TypeSafe accepts only `providerOptions.longContext` (boolean), sent as
 the `TypeSafe-Danger-Zone-Long-Context: true` header rather than a body field:
 it raises Jev's context limit from 64k tokens a request (32k a question) to
 262k, slower and less accurate by TypeSafe's account
-([models](https://docs.typesafe.ai/models#context-length)). SubQ, OpenCode,
+([models](https://docs.typesafe.ai/models#context-length)). Gemini Decisions, SubQ, OpenCode,
 Cloudflare and local adapters reject provider options.
 
 ```json
@@ -208,17 +224,25 @@ by `llama-cpp`, where it rescales the label-logprob readout (default 1; must be
 positive, at most 2, and representable for the local math). Other transports
 reject it.
 
-### Images
+### Images and multimodal media {#images}
 
 Supply `images: [{"data": "<base64>", "mimeType": "image/png", "type": "image"}]`.
-`type` is optional, as is `ref` (below). Data must be nonempty canonical base64, without whitespace,
+`type` is optional, as are `ref` (TypeSafe), `detail` (OpenAI: `low`, `high`, `auto`, `original`)
+and `resolution` (Gemini: `low`, `medium`, `high`, `ultra_high`). Data must be nonempty canonical base64, without whitespace,
 a URL or a data-URL prefix. No remote image URL is fetched by the client.
-Generic validation permits at most 128 images; adapter and byte limits still
-apply. It validates encoding and MIME, not image pixels.
+For richer multimodal inputs (feature `decision-media`), supply `media: [...]` with items of
+`type: "image" | "audio" | "video" | "document"`, required `mimeType`, and either base64 `data`
+or a public/signed HTTPS `uri` (passed through to the provider, never fetched by `jev-fabric`).
+Audio, video and document `media` items (plus optional `channels`, `sampleRate`, `resolution`,
+`processing`, `name`) are supported by `gemini-decisions`; direct `openai-decisions` accepts
+`media` image items (inline `data` or HTTPS `uri`, plus `detail`) and per-question `images`.
+Generic validation permits at most 128 images and 128 media items; adapter and byte limits still
+apply. It validates encoding and MIME, not media pixels/bytes.
 
-| Adapter | Implemented image behavior |
+| Adapter | Implemented image & media behavior |
 | --- | --- |
-| Direct OpenAI `openai-decisions` | Inline `input_image` parts with `image_url` data URLs; PNG/JPEG/WebP/GIF |
+| Direct OpenAI `openai-decisions` | Inline `input_image` parts with `image_url` data URLs or HTTPS `media` URIs, optional `detail`, per-question `images`; PNG/JPEG/WebP/GIF |
+| Gemini `gemini-decisions` | Native content blocks (`image`, `audio`, `video`, `document`) with base64 `data` or HTTPS `uri`, optional `resolution`, `processing`, `channels`, `sampleRate`, `name` |
 | Cloudflare Clef/Flash | `{content_type, base64}` objects; PNG/JPEG/WebP; at most 4 images, 4 MiB decoded each, 8 MiB decoded total, 13 MiB encoded request body. The documented 16-megapixel/image limit is checked by the server, not locally |
 | Cloudflare Jev/other models | No images |
 | SubQ `system-one` | `{mediaType, base64}` objects; PNG/JPEG/WebP; at most 4 images, 4 MiB decoded each, 8 MiB decoded total, 13 MiB encoded request body |
@@ -411,7 +435,8 @@ Primary references recorded by those modules:
 - [SubQ Decisions API](https://docs.subq.ai/endpoints/decisions-api/) and [models](https://docs.subq.ai/using-the-api/models/).
 - [OpenRouter SystemOne](https://openrouter.ai/docs/client-sdks/typescript/sdks/systemone/README.md) and [request schema](https://openrouter.ai/docs/client-sdks/typescript/models/decisionsrequest.md).
 - [Vercel decisions](https://vercel.com/docs/ai-gateway/modalities/decision) and [OpenAI Decisions compatibility](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions).
-- [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions.md).
+- [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions.md) and [create decision reference](https://developers.openai.com/api/reference/resources/decisions/methods/create.md).
+- [Google Gemini Decisions API](https://aistudio.google.com/docs/decisions-api.md) and [Gemini Decision 1](https://aistudio.google.com/docs/models/gemini-decision-1.md).
 - Cloudflare [Clef](https://developers.cloudflare.com/workers-ai/models/clef/schema-input.json) and [Clef Flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/schema-input.json) input schemas.
 - [OpenCode Zen](https://opencode.ai/docs/zen/) and [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 - Anthropic [Messages](https://platform.claude.com/docs/en/api/messages/create) and [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).

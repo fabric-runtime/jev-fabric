@@ -203,6 +203,7 @@ describe('decision requests', () => {
     const r = req({ b: { type: 'box', instructions: 'the mug in pic-1' } }, { provider: 'typesafe', images: [image] });
     const edges = { top: 0.25, bottom: 0.82, left: 0.44, right: 0.84 };
     expect(reply(r, response({ b: { type: 'box', box: edges, confidence: 0.92 } }, nativeUsage)).answers.b).toEqual({ type: 'box', box: edges, confidence: 0.92 });
+    expect(reply(r, response({ b: { type: 'box', box: edges, confidence: null } }, nativeUsage)).answers.b).toEqual({ type: 'box', box: edges });
     expect(accepted('reply', r, '{"answers":{"b":{"type":"box","box":{"left":0,"right":1.0,"top":0E0,"bottom":1}}}}', 'system-one', 'm')).toContain('"box":{"top":0E0,"bottom":1,"left":0,"right":1.0}');
     for (const box of [{ ...edges, top: 0.9 }, { ...edges, right: 0.44 }, { ...edges, bottom: 1.01 }, { ...edges, left: -0.1 }, { ...edges, extra: 0 }, { top: 0.1, bottom: 0.2, left: 0.3 }, [0, 1, 0, 1], { ...edges, top: '0.1' }])
       rejectReply(r, response({ b: { type: 'box', box } }));
@@ -248,9 +249,182 @@ describe('decision requests', () => {
     for (const provider of ['vercel', 'vercel-evaluate']) expect(body(req(undefined, { provider, providerOptions: opts })).providerOptions).toEqual(opts);
     expect(body(req(undefined, { provider: 'vercel-decisions', providerOptions: opts }), 'openai-decisions').providerOptions).toEqual(opts);
     expect(body(req(undefined, { providerOptions: { safety_identifier: 'user-🙂' } }), 'openai-decisions').safety_identifier).toBe('user-🙂');
+    expect(body(req(undefined, { providerOptions: { safety_identifier: 'x'.repeat(128) } }), 'openai-decisions').safety_identifier).toBe('x'.repeat(128));
     rejected('body', req(undefined, { providerOptions: { safety_identifier: false } }), 'openai-decisions', 'm');
-    rejected('body', req(undefined, { providerOptions: { safety_identifier: 'x'.repeat(65) } }), 'openai-decisions', 'm');
+    rejected('body', req(undefined, { providerOptions: { safety_identifier: 'x'.repeat(129) } }), 'openai-decisions', 'm');
     rejected('body', req(undefined, { provider: 'typesafe', providerOptions: opts }), 'system-one', 'm');
+  });
+
+  test('OpenAI Decisions GA: prompt caching, inputJson, image detail/URI, per-question images and 2-choice minimum', () => {
+    const cached = body(
+      req(undefined, {
+        state: { order: 42 },
+        providerOptions: {
+          safety_identifier: 'org-user-1',
+          prompt_cache_key: 'route-v1',
+          prompt_cache_options: { mode: 'explicit', ttl: '30m' },
+          inputJson: true,
+        },
+      }),
+      'openai-decisions',
+      'gpt-6-luna',
+    );
+    expect(cached.safety_identifier).toBe('org-user-1');
+    expect(cached.prompt_cache_key).toBe('route-v1');
+    expect(cached.prompt_cache_options).toEqual({ mode: 'explicit', ttl: '30m' });
+    expect(cached.inputJson).toBeUndefined();
+    expect(cached.input).toEqual([{ role: 'user', content: [{ type: 'input_json', data: { order: 42 } }] }]);
+
+    const multimodal = body(
+      req(
+        {
+          match: {
+            type: 'predicate',
+            instructions: 'Matches the reference photo?',
+            images: [{ uri: 'https://example.com/ref.png', detail: 'high' }],
+          },
+        },
+        {
+          state: 'Inspect',
+          images: [{ data: 'AA==', mimeType: 'image/png', detail: 'low' }],
+          media: [{ type: 'image', uri: 'https://example.com/item.jpg', mimeType: 'image/jpeg', detail: 'original' }],
+        },
+      ),
+      'openai-decisions',
+      'gpt-6-luna',
+    );
+    expect(multimodal.input).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Inspect' },
+          { type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'low' },
+          { type: 'input_image', image_url: 'https://example.com/item.jpg', detail: 'original' },
+        ],
+      },
+    ]);
+    expect(multimodal.questions[0].instructions).toEqual([
+      { type: 'input_text', text: 'Matches the reference photo?' },
+      { type: 'input_image', image_url: 'https://example.com/ref.png', detail: 'high' },
+    ]);
+
+    rejected('body', req({ c: q('choice', { only: null }) }), 'openai-decisions', 'gpt-6-luna');
+    rejected('body', req({ s: q('score', Array.from({ length: 11 }, (_, i) => `l${i}`)) }), 'openai-decisions', 'gpt-6-luna');
+    rejected('body', req(undefined, { state: 'plain', providerOptions: { inputJson: true } }), 'openai-decisions', 'gpt-6-luna');
+    rejected('body', req(undefined, { providerOptions: { prompt_cache_key: 'x'.repeat(65) } }), 'openai-decisions', 'gpt-6-luna');
+    rejected('body', req(undefined, { providerOptions: { prompt_cache_options: { mode: 'bogus' } } }), 'openai-decisions', 'gpt-6-luna');
+    rejected('body', req(undefined, { providerOptions: { prompt_cache_options: { ttl: '1h' } } }), 'openai-decisions', 'gpt-6-luna');
+    rejected(
+      'body',
+      req({ q: { type: 'boolean', instructions: 'x', images: [{ data: 'AA==', mimeType: 'image/png' }] } }, { provider: 'vercel-decisions' }),
+      'openai-decisions',
+      'openai/gpt-6-luna-decisions',
+    );
+  });
+
+  test('Gemini Decisions: native noul/choice/score, 2..255 score levels, multimodal blocks, usage and safety refusals', () => {
+    const r = req(
+      {
+        needs_refund: { type: 'boolean', instructions: 'Needs refund?', criteria: { true: 'asks for refund', false: 'general question' } },
+        dept: q('choice', { billing: 'Payments', 'tech support': null }),
+        severity: q('score', Array.from({ length: 12 }, (_, i) => `level ${i}`)),
+      },
+      {
+        provider: 'gemini',
+        state: { ticket: 'charged twice' },
+        images: [{ data: 'AA==', mimeType: 'image/png', resolution: 'low' }],
+        media: [
+          { type: 'document', data: 'AA==', mimeType: 'application/pdf', resolution: 'low', processing: { type: 'static', page_options: { start_page: 1, end_page: 2, content_layers: ['page_text'] } } },
+          { type: 'audio', uri: 'https://storage.googleapis.com/bucket/call.wav?sig=1', mimeType: 'audio/wav', channels: 1, sampleRate: 16000, processing: { type: 'static', start_offset: '0s', end_offset: '30.5s' } },
+          { type: 'video', uri: 'https://www.youtube.com/watch?v=9hE5-98ZeCg', mimeType: 'video/mp4', resolution: 'medium', processing: { type: 'static', fps: 1.5, content_layers: ['frames', 'transcript'] }, name: 'clip-a' },
+        ],
+      },
+    );
+    const got = body(r, 'gemini-decisions', 'gemini-decision-1');
+    expect(got.model).toBe('gemini-decision-1');
+    expect(got.input).toEqual([
+      { type: 'text', text: '{"ticket":"charged twice"}' },
+      { type: 'image', data: 'AA==', mime_type: 'image/png', resolution: 'low' },
+      { type: 'document', data: 'AA==', mime_type: 'application/pdf', resolution: 'low', processing: { type: 'static', page_options: { start_page: 1, end_page: 2, content_layers: ['page_text'] } } },
+      { type: 'audio', uri: 'https://storage.googleapis.com/bucket/call.wav?sig=1', mime_type: 'audio/wav', channels: 1, sample_rate: 16000, processing: { type: 'static', start_offset: '0s', end_offset: '30.5s' } },
+      { type: 'video', uri: 'https://www.youtube.com/watch?v=9hE5-98ZeCg', mime_type: 'video/mp4', resolution: 'medium', processing: { type: 'static', fps: 1.5, content_layers: ['frames', 'transcript'] }, name: 'clip-a' },
+    ]);
+    expect(got.questions.needs_refund).toEqual({
+      type: 'noul',
+      instructions: 'Needs refund?',
+      criteria: { true_description: 'asks for refund', false_description: 'general question' },
+    });
+    expect(got.questions.dept).toEqual({
+      type: 'choice',
+      instructions: 'judge 🙂',
+      criteria: { billing: 'Payments', 'tech support': '' },
+    });
+    expect(got.questions.severity.criteria).toHaveLength(12);
+
+    // Plain text input when no media/images are present.
+    expect(body(req({ ok: q() }, { provider: 'gemini', state: 'plain text' }), 'gemini-decisions', 'gemini-decision-1').input).toBe('plain text');
+
+    // Gemini-only guards: question key syntax, choice key spaces/min, non-empty input/score, no providerOptions/question images.
+    for (const badReq of [
+      req({ 'bad.id': q() }, { provider: 'gemini', state: 'x' }),
+      req({ ['a'.repeat(65)]: q() }, { provider: 'gemini', state: 'x' }),
+      req({ q: q('choice', { only: 'one' }) }, { provider: 'gemini', state: 'x' }),
+      req({ q: q('choice', { ' leading': 'a', b: 'b' }) }, { provider: 'gemini', state: 'x' }),
+      req({ q: q('choice', { 'nbsp\u00a0': 'a', b: 'b' }) }, { provider: 'gemini', state: 'x' }),
+      req({ q: q('score', ['', 'high']) }, { provider: 'gemini', state: 'x' }),
+      req({ q: q() }, { provider: 'gemini', state: '' }),
+      req({ q: q() }, { provider: 'gemini', state: 'x', providerOptions: {} }),
+      req({ q: { type: 'boolean', instructions: 'x', images: [{ data: 'AA==', mimeType: 'image/png' }] } }, { provider: 'gemini', state: 'x' }),
+    ]) rejected('body', badReq, 'gemini-decisions', 'gemini-decision-1');
+
+    // TypeSafe/SystemOne still reject >10 score levels and non-image media.
+    rejected('body', req({ s: q('score', Array.from({ length: 11 }, (_, i) => `l${i}`)) }), 'system-one', 'jev-latest');
+    rejected('body', req(undefined, { provider: 'typesafe', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] }), 'system-one', 'jev-latest');
+
+    // Gemini live wire reply: noul + confidence, choice, score, usage with total_input_tokens/total_output_tokens.
+    const raw = JSON.stringify({
+      answers: {
+        needs_refund: { type: 'noul', noul: 0.99, confidence: 0.99 },
+        dept: { type: 'choice', choice: 'billing', probabilities: { billing: 0.98, 'tech support': 0.02 }, confidence: 0.98 },
+        severity: {
+          type: 'score',
+          score: 10.5,
+          probabilities: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [String(i), i === 10 ? 0.5 : i === 11 ? 0.5 : 0])),
+          confidence: 0.5,
+        },
+      },
+      usage: {
+        total_input_tokens: 142,
+        total_output_tokens: 0,
+        total_tokens: 142,
+        input_tokens_by_modality: [{ modality: 'text', tokens: 142 }],
+      },
+    });
+    const parsed = reply(r, raw, 'gemini-decisions', 'gemini-decision-1');
+    expect(parsed.model).toBe('gemini-decision-1');
+    expect(parsed.provenance).toEqual({ kind: 'native' });
+    expect(parsed.usage).toEqual({ input_tokens: 142, output_tokens: 0 });
+    expect(parsed.answers.needs_refund).toEqual({ type: 'boolean', probability: 0.99, confidence: 0.99 });
+    expect(parsed.answers.dept).toEqual({ type: 'choice', choice: 'billing', confidence: 0.98, probabilities: { billing: 0.98, 'tech support': 0.02 } });
+    expect(parsed.answers.severity.score).toBe(10.5);
+    expect(accepted('raw_usage', raw, 'gemini-decisions')).toBe('[142,0]');
+
+    // Proto3 omitted total_output_tokens (= 0) is safe when total_tokens matches total_input_tokens.
+    expect(accepted('raw_usage', '{"usage":{"total_input_tokens":50,"total_tokens":50}}', 'gemini-decisions')).toBe('[50,0]');
+    rejected('raw_usage', '{"usage":{"total_input_tokens":50,"total_tokens":60}}', 'gemini-decisions');
+    rejected('raw_usage', '{"usage":{"total_input_tokens":50,"total_output_tokens":0,"total_tool_use_tokens":3}}', 'gemini-decisions');
+
+    // Gemini prompt_feedback block expands to per-question refusals.
+    const blocked = reply(
+      req({ a: q(), b: q() }, { provider: 'gemini', state: 'x' }),
+      JSON.stringify({ prompt_feedback: { block_reason: 'SAFETY', block_reason_message: 'blocked' }, usage: { total_input_tokens: 10, total_output_tokens: 0, total_tokens: 10 } }),
+      'gemini-decisions',
+      'gemini-decision-1',
+    );
+    expect(blocked.answers).toEqual({
+      a: { type: 'refusal', reason: 'SAFETY', message: 'blocked' },
+      b: { type: 'refusal', reason: 'SAFETY', message: 'blocked' },
+    });
   });
   test('Cloudflare enforces decoded image byte caps exactly', () => {
     expect(accepted('cloudflare-size', '1398101', 'AA==', '2')).toBe('accepted');

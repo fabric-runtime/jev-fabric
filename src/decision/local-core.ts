@@ -107,7 +107,7 @@ function prepareOf(request: Json, model: string, timeout: number, allowLocal: bo
   const checked = unwrap(Codec.validate(request))
   guard(allowLocal && enabled(field(checked, 'allowLocal')), 'local classification requires allowLocal:true')
   guard(apiOk(field(request, 'api')), 'expected llama-cpp chat API')
-  guard(noImages(field(request, 'images')) && noImages(field(request, 'image')), 'llama-cpp chat readout does not support images')
+  guard(noImages(field(request, 'images')) && noImages(field(request, 'image')) && noImages(field(request, 'media')), 'llama-cpp chat readout does not support images')
   guard(W.label(model, 256), 'invalid local model')
   guard(timeout >= 1 && timeout <= 3600000, 'invalid local timeout')
   const state = W.need(request, 'state')

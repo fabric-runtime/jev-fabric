@@ -177,7 +177,7 @@ test('portable structural constraints reject unused targets before credentials o
 });
 
 test('portable valid APIs and scalar boundaries parse before provider compatibility and local opt-in', () => {
-  for (const api of ['system-one', 'cloudflare', 'openai-decisions', 'vercel-evaluate', 'llama-cpp', 'llama-system-one', 'anthropic', 'google']) {
+  for (const api of ['system-one', 'cloudflare', 'openai-decisions', 'gemini-decisions', 'vercel-evaluate', 'llama-cpp', 'llama-system-one', 'anthropic', 'google']) {
     const extra = { DECISION_PROFILES: JSON.stringify({ version: 1, profiles: { other: { provider: 'typesafe', api, model: '😀'.repeat(256) } } }) };
     expect(resolution({}, extra).credential.resolved).toBe(false);
     expect(resolution({ profile: 'other', api: 'system-one', model: 'override' }, extra).target.api).toBe('system-one');
@@ -272,6 +272,12 @@ test('resolved image capabilities reflect Cloudflare models and real adapter con
   rejected({ provider: 'openai', images: ['https://example.com/image.png'] });
   rejected({ provider: 'openai', images: [{ ...image, data: 'bad=' }] });
   expect(resolution({ provider: 'openai', images: [image] }).imageSupport).toBe('supported');
+  const gemini = resolution({ provider: 'gemini', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] });
+  expect(gemini.imageSupport).toBe('supported');
+  expect(gemini.generated).toBe(false);
+  expect(gemini.target).toMatchObject({ provider: 'gemini', api: 'gemini-decisions', model: 'gemini-decision-1', endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' });
+  expect(gemini.credential).toEqual({ env: 'GEMINI_API_KEY', resolved: false });
+  rejected({ provider: 'openai', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] });
   const subq = resolution({ provider: 'subq', images: [image] });
   expect(subq.imageSupport).toBe('supported');
   expect(subq.target).toMatchObject({ provider: 'subq', api: 'system-one', model: 'subq-snap-preview', endpoint: 'https://api.subq.ai/v1/systemone' });

@@ -17,7 +17,7 @@ child literally.
 ## Check the install
 
 ```bash
-jev-fabric -- --version        # 0.9.1-native (Bun 1.4.4; darwin-arm64)
+jev-fabric -- --version        # 0.10.0-native (Bun 1.4.4; darwin-arm64)
 jev-fabric -- capabilities     # {"version":…,"protocol":2,"store":1,"platform":…,"features":[…]}
 ```
 
@@ -162,10 +162,20 @@ HTTP requires exact loopback and `allowLocal:true`. Neither opt-in grants
 permission to make model calls.
 
 With TypeSafe, `decide` also takes images and a `box` question (one bounding
-box, Jev 1.14: `jev-preview` or `jev-1.14.0`). Each image needs a `ref`
+box, Jev 1.14: `jev-latest` / `jev-1.14.0`). Each image needs a `ref`
 written into the state or instructions where it belongs;
 `providerOptions: {"longContext": true}` lifts the context limit. TypeSafe calls
 these experimental, so don't rely on them for production decisions.
+
+With Gemini Decisions (`provider: "gemini"`, `api: "gemini-decisions"`, model
+`gemini-decision-1`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`), `decide` uses native
+calibrated probabilities with zero output tokens (no `allowGenerated` needed) and
+supports `images` as well as `media` (`image`, `audio`, `video`, `document`, base64
+`data` or HTTPS `uri`, `resolution`, `processing`) and 2..255 score levels.
+Direct OpenAI (`provider: "openai"`, `gpt-6-luna`, `OPENAI_API_KEY`) supports
+`images` (with `detail`), HTTPS image `media`, per-question `images`, and
+`providerOptions` (`safety_identifier`, `prompt_cache_key`, `prompt_cache_options`,
+`inputJson`).
 
 See [the decisions reference](https://github.com/fabric-runtime/jev-fabric/blob/main/docs/decisions.md)
 for supported image adapters, options, credentials and client examples.

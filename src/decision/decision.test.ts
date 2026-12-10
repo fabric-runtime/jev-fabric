@@ -142,9 +142,32 @@ test('a used client cannot be evaluated again (affine)', async () => {
   await expect(decide(c, request, {env, decisionTransport: fake([]).transport})).rejects.toThrow('consumed')
 })
 
+test('Gemini Decisions routes with x-goog-api-key and falls back to GOOGLE_API_KEY', async () => {
+  const raw = JSON.stringify({
+    answers: {q: {type: 'noul', noul: 0.91, confidence: 0.91}},
+    usage: {total_input_tokens: 24, total_output_tokens: 0, total_tokens: 24},
+  })
+  const f = fake([raw])
+  const env = {GOOGLE_API_KEY: key}
+  const r = await decide(session(env), {...request, provider: 'gemini'}, {env, decisionTransport: f.transport, transport: noJev})
+  expect(r.value).toMatchObject({
+    httpStatus: 200,
+    status: 'ok',
+    provider: 'gemini',
+    api: 'gemini-decisions',
+    model: 'gemini-decision-1',
+    answers: {q: {type: 'boolean', probability: 0.91, confidence: 0.91}},
+    usage: {input_tokens: 24, output_tokens: 0},
+    provenance: {kind: 'native'},
+  })
+  expect(f.sent[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions')
+  expect(f.sent[0]!.key).toBe(key)
+  expect(r.next.budget).toMatchObject({remaining: 3, evaluations: 1, tokens: 24})
+})
+
 test('the CLI verbs: argument errors and decision-providers', async () => {
   expect(await Cli.decideFlagsFile('x', 'none.json', '1', '{}', {env: {}})).toEqual({stdout: '', stderr: 'decision timeout and token limit must be integers\n', exit: 2})
   const providers = Cli.decisionProviders()
   expect(providers.exit).toBe(0)
-  expect(JSON.parse(providers.stdout)).toHaveLength(14)
+  expect(JSON.parse(providers.stdout)).toHaveLength(15)
 })

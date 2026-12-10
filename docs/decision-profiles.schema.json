@@ -29,7 +29,7 @@
       "required": ["provider"],
       "properties": {
         "provider": { "type": "string", "minLength": 1 },
-        "api": { "enum": ["system-one", "cloudflare", "openai-decisions", "vercel-evaluate", "llama-cpp", "llama-system-one", "anthropic", "google"] },
+        "api": { "enum": ["system-one", "cloudflare", "openai-decisions", "gemini-decisions", "vercel-evaluate", "llama-cpp", "llama-system-one", "anthropic", "google"] },
         "model": { "type": "string", "minLength": 1, "maxLength": 256 },
         "endpoint": { "type": "string", "minLength": 1 },
         "allowLocal": { "type": "boolean" },
