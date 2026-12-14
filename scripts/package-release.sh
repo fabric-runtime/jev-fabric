@@ -37,6 +37,8 @@ cp "$binary" "$root/bin/jev-fabric"
 chmod 755 "$root/bin/jev-fabric"
 cp -R examples/native examples/doom examples/browser examples/clients "$root/examples/"
 cp examples/decision-profiles.json "$root/examples/"
+mkdir -p "$root/scripts"
+bun build scripts/decision-usage.ts --target=bun --outfile "$root/scripts/decision-usage.js" >&2
 cp -R docs "$root/docs"
 # Clients ship without their tests.
 mkdir -p "$root/clients/python" "$root/clients/typescript"

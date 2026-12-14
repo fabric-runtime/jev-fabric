@@ -216,7 +216,14 @@ Supported option fragments (merge with `state` and `questions`):
 {"provider": "google", "allowGenerated": true, "temperature": 0.2, "providerOptions": {"maxOutputTokens": 1024, "topP": 0.9, "topK": 32}}
 ```
 
-Anthropic only accepts `max_tokens` (default 4096). Google accepts
+Anthropic accepts `max_tokens` (default 4096) and optional automatic prompt
+caching via `"providerOptions":{"cache_control":{"type":"ephemeral","ttl":"5m"}}`.
+The TTL can be omitted, `5m` or `1h`. Enable it only for repeated long prefixes.
+[Anthropic charges for cache writes](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+and applies model-specific minimum lengths. A changed state in the single
+evidence block can prevent reuse. No caching option is sent by default.
+
+Google accepts
 `maxOutputTokens`, `temperature` (0..2), `topP` (0..1), `topK`; integer limits
 must be positive and at most 2147483647. Do not supply Google temperature both
 at top level and in options. Top-level temperature is otherwise supported only
@@ -447,3 +454,32 @@ the one route exercised live for this documentation (2026-10-13,
 `subq-snap-preview`): `jev`, `decide` with and without an image, and its 401 and
 422 replies. No other paid or live provider calls were performed; model
 availability, account access and full vendor conformance are not claimed.
+
+## Checking repeated inputs and token usage offline
+
+Run `bun scripts/decision-usage.ts < decisions.jsonl` from this checkout.
+In an extracted release or npm package use `bun scripts/decision-usage.js < decisions.jsonl`.
+It accepts one decision request, result or serve envelope per line. It also
+reads Reflex gate rows containing `decisionUsage`. Use a single source per
+event to avoid counting it twice. Keep sensitive records local.
+
+The report separates identical request bodies from repeated question maps.
+It compares compact JSON in field order, preserving number spelling and
+ignoring serve IDs. The byte totals are payload measurements, not token counts.
+The tool retains hashes in memory and prints aggregate data only. It does
+not dispatch requests or reuse answers.
+
+`byApi` sums reported input and output counters independently as decimal strings.
+`unknown` counts responses missing either total. `skipped` includes malformed
+lines and old gate entries without usage. Cache reads and writes are subsets
+of input. Check `cacheReports` before interpreting zeros. Raw responses can
+supply cache details that aggregate gate logs omit. These totals cover only
+the records provided and can combine different models or gateways.
+
+For [Gemini Decision 1](https://aistudio.google.com/docs/pricing#gemini-decision),
+put independent questions about the same state in a single question map.
+Shared input is billed once per request and each rubric adds input tokens.
+Context caching is unavailable. Repeated question bytes identify instructions
+worth reviewing for redundancy. Keep distinct state and authorization contexts
+separate. Other native adapters also accept shared state, subject to their
+individual limits and billing rules.

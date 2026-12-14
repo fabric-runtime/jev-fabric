@@ -389,3 +389,16 @@ test('bounded strict rendering and generated parsing exceed legacy 1 MiB limit',
   const refused = { q: { type: 'refusal', refusal: large } };
   expect(ok('unwrap', 'anthropic', reply('anthropic', refused)).answers.q.refusal.length).toBe(large.length);
 }, 120000);
+
+test('Anthropic automatic caching is explicit and strictly scoped', () => {
+  expect(ok('body', 'anthropic', req()).cache_control).toBeUndefined()
+  for (const cache_control of [{type: 'ephemeral'}, {type: 'ephemeral', ttl: '5m'}, {type: 'ephemeral', ttl: '1h'}]) {
+    const input = {...req(), providerOptions: {cache_control}}
+    const body = ok('body', 'anthropic', input)
+    expect(body.cache_control).toEqual(cache_control)
+    expect(body.max_tokens).toBe(4096)
+    bad('body', 'google', input)
+  }
+  for (const cache_control of [null, {}, [], {type: 'persistent'}, {type: 'ephemeral', ttl: '1d'}, {type: 'ephemeral', key: 'SECRET'}])
+    bad('body', 'anthropic', {...req(), providerOptions: {cache_control}})
+})

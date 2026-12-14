@@ -1,5 +1,10 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.10.1
+
+- Anthropic generated decisions accept opt-in ephemeral prompt caching with a 5-minute or 1-hour lifetime. Existing requests remain unchanged.
+- Audit repeated requests, repeated question sets and provider token counts offline, including Gemini Decisions and Reflex guard logs. With Bun installed, run `bun scripts/decision-usage.js < decisions.jsonl` from the extracted release or npm package. No model calls are made.
+
 ## Changes in 0.10.0
 
 - **Gemini Decisions (`provider: "gemini"`, `api: "gemini-decisions"`)**: native support for Google's `gemini-decision-1` endpoint (`POST https://generativelanguage.googleapis.com/v1beta/decisions`) with `x-goog-api-key` auth (`GEMINI_API_KEY`, fallback `GOOGLE_API_KEY`), calibrated `noul`/`choice`/`score` (2..255 levels), `prompt_feedback` refusal expansion, and zero-output token usage accounting (`total_input_tokens` / `total_output_tokens`). Aliases `gemini-decisions` and `google-decisions` canonicalize to `gemini`; `google` remains the generated `generateContent` preset (`allowGenerated: true`).

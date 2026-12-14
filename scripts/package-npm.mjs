@@ -73,6 +73,7 @@ try {
   const release = join(scratch, platforms[0].archive, "jev-fabric");
   cpSync(join(release, "clients"), join(main, "clients"), { recursive: true });
   cpSync(join(release, "skills"), join(main, "skills"), { recursive: true });
+  cpSync(join(release, "scripts"), join(main, "scripts"), { recursive: true });
   // The library as source, for Bun: src/**/*.ts minus tests and test helpers.
   const library = (path) => path.endsWith(".ts") && !/\.test(-main|-util)?\.ts$/.test(path);
   cpSync(join(root, "src"), join(main, "src"), {
@@ -104,7 +105,7 @@ try {
       "./package.json": "./package.json",
     },
     bin: { "jev-fabric": "bin/jev-fabric.js" },
-    files: ["index.js", "index.d.ts", "bun.ts", "src", "bin/jev-fabric.js", "clients", "skills", "README.md", "LICENSE"],
+    files: ["index.js", "index.d.ts", "bun.ts", "src", "scripts/decision-usage.js", "bin/jev-fabric.js", "clients", "skills", "README.md", "LICENSE"],
     // Exact pins: the locator and the executable ship as one version.
     optionalDependencies: Object.fromEntries(platforms.map((platform) => [platform.name, version])),
     engines: { node: ">=18", bun: ">=1.4.4" },

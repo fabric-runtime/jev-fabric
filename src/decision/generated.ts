@@ -131,9 +131,16 @@ function positiveInteger(v: Json): void {
 
 const boundedNumber = (v: Json, top: number) => void W.decimal(v, BigInt(top))
 
-// Only max_tokens for Anthropic; Google's sampling controls exactly. Never
-// arbitrary fields or nested provider configuration.
+// Allow only the documented ephemeral cache policy. Writes can cost extra,
+// so never add a breakpoint unless explicitly requested.
 function option(api: string, key: string, v: Json): void {
+  if (api === 'anthropic' && key === 'cache_control') {
+    guard(W.only(W.object(v), ['type', 'ttl']), 'unsupported cache control field')
+    guard(W.string(W.need(v, 'type')) === 'ephemeral', 'invalid cache type')
+    const ttl = field(v, 'ttl')
+    if (ttl !== undefined) guard(['5m', '1h'].includes(W.string(ttl)), 'invalid cache lifetime')
+    return
+  }
   if ((api === 'anthropic' && key === 'max_tokens') || (api === 'google' && (key === 'maxOutputTokens' || key === 'topK'))) return positiveInteger(v)
   if (api === 'google' && key === 'temperature') return boundedNumber(v, 2)
   if (api === 'google' && key === 'topP') return boundedNumber(v, 1)
