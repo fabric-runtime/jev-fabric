@@ -1,5 +1,10 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.10.2
+
+- Gemini Decisions now defaults to `gemini-decision-2`. Existing Google AI Studio keys work. Set `model` to `gemini-decision-1` to retain the previous model.
+- Decision 2 supports probabilities from 0 through 1 and changes score confidence. Review thresholds using [Google’s migration guidance](https://aistudio.google.com/docs/decisions-api#calibration-migration).
+
 ## Changes in 0.10.1
 
 - Anthropic generated decisions accept opt-in ephemeral prompt caching with a 5-minute or 1-hour lifetime. Existing requests remain unchanged.

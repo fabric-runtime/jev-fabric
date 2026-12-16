@@ -275,7 +275,7 @@ test('resolved image capabilities reflect Cloudflare models and real adapter con
   const gemini = resolution({ provider: 'gemini', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] });
   expect(gemini.imageSupport).toBe('supported');
   expect(gemini.generated).toBe(false);
-  expect(gemini.target).toMatchObject({ provider: 'gemini', api: 'gemini-decisions', model: 'gemini-decision-1', endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' });
+  expect(gemini.target).toMatchObject({ provider: 'gemini', api: 'gemini-decisions', model: 'gemini-decision-2', endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' });
   expect(gemini.credential).toEqual({ env: 'GEMINI_API_KEY', resolved: false });
   rejected({ provider: 'openai', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] });
   const subq = resolution({ provider: 'subq', images: [image] });

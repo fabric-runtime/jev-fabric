@@ -155,7 +155,7 @@ test('Gemini Decisions routes with x-goog-api-key and falls back to GOOGLE_API_K
     status: 'ok',
     provider: 'gemini',
     api: 'gemini-decisions',
-    model: 'gemini-decision-1',
+    model: 'gemini-decision-2',
     answers: {q: {type: 'boolean', probability: 0.91, confidence: 0.91}},
     usage: {input_tokens: 24, output_tokens: 0},
     provenance: {kind: 'native'},

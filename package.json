@@ -1,6 +1,6 @@
 {
   "name": "jev-fabric",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "private": true,
   "description": "Native process orchestration with typed, explicit Jev decisions, written in TypeScript and proven with gdp-wired.",
   "type": "module",

@@ -340,8 +340,8 @@ describe('decision requests', () => {
         ],
       },
     );
-    const got = body(r, 'gemini-decisions', 'gemini-decision-1');
-    expect(got.model).toBe('gemini-decision-1');
+    const got = body(r, 'gemini-decisions', 'gemini-decision-2');
+    expect(got.model).toBe('gemini-decision-2');
     expect(got.input).toEqual([
       { type: 'text', text: '{"ticket":"charged twice"}' },
       { type: 'image', data: 'AA==', mime_type: 'image/png', resolution: 'low' },
@@ -362,7 +362,7 @@ describe('decision requests', () => {
     expect(got.questions.severity.criteria).toHaveLength(12);
 
     // Plain text input when no media/images are present.
-    expect(body(req({ ok: q() }, { provider: 'gemini', state: 'plain text' }), 'gemini-decisions', 'gemini-decision-1').input).toBe('plain text');
+    expect(body(req({ ok: q() }, { provider: 'gemini', state: 'plain text' }), 'gemini-decisions', 'gemini-decision-2').input).toBe('plain text');
 
     // Gemini-only guards: question key syntax, choice key spaces/min, non-empty input/score, no providerOptions/question images.
     for (const badReq of [
@@ -375,16 +375,16 @@ describe('decision requests', () => {
       req({ q: q() }, { provider: 'gemini', state: '' }),
       req({ q: q() }, { provider: 'gemini', state: 'x', providerOptions: {} }),
       req({ q: { type: 'boolean', instructions: 'x', images: [{ data: 'AA==', mimeType: 'image/png' }] } }, { provider: 'gemini', state: 'x' }),
-    ]) rejected('body', badReq, 'gemini-decisions', 'gemini-decision-1');
+    ]) rejected('body', badReq, 'gemini-decisions', 'gemini-decision-2');
 
     // TypeSafe/SystemOne still reject >10 score levels and non-image media.
     rejected('body', req({ s: q('score', Array.from({ length: 11 }, (_, i) => `l${i}`)) }), 'system-one', 'jev-latest');
     rejected('body', req(undefined, { provider: 'typesafe', media: [{ type: 'document', data: 'AA==', mimeType: 'application/pdf' }] }), 'system-one', 'jev-latest');
 
-    // Gemini live wire reply: noul + confidence, choice, score, usage with total_input_tokens/total_output_tokens.
+    // Gemini Decision 2 wire reply: noul + confidence, choice, score, usage with total_input_tokens/total_output_tokens.
     const raw = JSON.stringify({
       answers: {
-        needs_refund: { type: 'noul', noul: 0.99, confidence: 0.99 },
+        needs_refund: { type: 'noul', noul: 1, confidence: 1 },
         dept: { type: 'choice', choice: 'billing', probabilities: { billing: 0.98, 'tech support': 0.02 }, confidence: 0.98 },
         severity: {
           type: 'score',
@@ -400,11 +400,11 @@ describe('decision requests', () => {
         input_tokens_by_modality: [{ modality: 'text', tokens: 142 }],
       },
     });
-    const parsed = reply(r, raw, 'gemini-decisions', 'gemini-decision-1');
-    expect(parsed.model).toBe('gemini-decision-1');
+    const parsed = reply(r, raw, 'gemini-decisions', 'gemini-decision-2');
+    expect(parsed.model).toBe('gemini-decision-2');
     expect(parsed.provenance).toEqual({ kind: 'native' });
     expect(parsed.usage).toEqual({ input_tokens: 142, output_tokens: 0 });
-    expect(parsed.answers.needs_refund).toEqual({ type: 'boolean', probability: 0.99, confidence: 0.99 });
+    expect(parsed.answers.needs_refund).toEqual({ type: 'boolean', probability: 1, confidence: 1 });
     expect(parsed.answers.dept).toEqual({ type: 'choice', choice: 'billing', confidence: 0.98, probabilities: { billing: 0.98, 'tech support': 0.02 } });
     expect(parsed.answers.severity.score).toBe(10.5);
     expect(accepted('raw_usage', raw, 'gemini-decisions')).toBe('[142,0]');
@@ -419,7 +419,7 @@ describe('decision requests', () => {
       req({ a: q(), b: q() }, { provider: 'gemini', state: 'x' }),
       JSON.stringify({ prompt_feedback: { block_reason: 'SAFETY', block_reason_message: 'blocked' }, usage: { total_input_tokens: 10, total_output_tokens: 0, total_tokens: 10 } }),
       'gemini-decisions',
-      'gemini-decision-1',
+      'gemini-decision-2',
     );
     expect(blocked.answers).toEqual({
       a: { type: 'refusal', reason: 'SAFETY', message: 'blocked' },

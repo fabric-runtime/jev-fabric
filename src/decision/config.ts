@@ -61,7 +61,7 @@ export const PRESETS: readonly Settings[] = [
   s('vercel-evaluate', 'vercel-evaluate', 'https://ai-gateway.vercel.sh/v1/evaluate', 'typesafe-ai/jev', 'AI_GATEWAY_API_KEY', 'bearer'),
   s('vercel-decisions', 'openai-decisions', 'https://ai-gateway.vercel.sh/v1/decisions', 'openai/gpt-6-luna-decisions', 'AI_GATEWAY_API_KEY', 'bearer'),
   s('openai', 'openai-decisions', 'https://api.openai.com/v1/decisions', 'gpt-6-luna', 'OPENAI_API_KEY', 'bearer'),
-  s('gemini', 'gemini-decisions', 'https://generativelanguage.googleapis.com/v1beta/decisions', 'gemini-decision-1', 'GEMINI_API_KEY', 'google'),
+  s('gemini', 'gemini-decisions', 'https://generativelanguage.googleapis.com/v1beta/decisions', 'gemini-decision-2', 'GEMINI_API_KEY', 'google'),
   s('cloudflare-workers-ai', 'cloudflare', '', 'typesafe/jev', 'CLOUDFLARE_API_TOKEN', 'bearer'),
   s('opencode', 'system-one', 'https://opencode.ai/zen/v1/systemone', 'jev-1.13', 'OPENCODE_API_KEY', 'bearer'),
   s('llama.cpp', 'llama-cpp', 'http://127.0.0.1:8080', 'local', 'LLAMA_API_KEY', 'bearer'),

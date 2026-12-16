@@ -29,7 +29,7 @@ test('usage reflects provider totals, never adds cached tokens twice', () => {
 test('Reflex gate log rows expose token counts without commands or earlier rows being billed', () => {
   const audit = new DecisionUsage()
   audit.add('{"command":"SECRET","jevMs":103}')
-  audit.add('{"command":"SECRET","decisionUsage":{"api":"gemini-decisions","model":"gemini-decision-1","usage":{"input_tokens":321,"output_tokens":0}}}')
+  audit.add('{"command":"SECRET","decisionUsage":{"api":"gemini-decisions","model":"gemini-decision-2","usage":{"input_tokens":321,"output_tokens":0}}}')
   expect(audit.report().byApi['gemini-decisions']).toMatchObject({responses:1, input:321n, output:0n, unknown:0, cacheReports:0})
   expect(audit.report().skipped).toBe(1)
 })

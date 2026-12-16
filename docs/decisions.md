@@ -125,7 +125,7 @@ Image support describes the adapter, not every model behind it.
 | `vercel-evaluate` | `vercel-evaluate` | `typesafe-ai/jev` | `https://ai-gateway.vercel.sh/v1/evaluate` | `AI_GATEWAY_API_KEY` |
 | `vercel-decisions` | `openai-decisions` | `openai/gpt-6-luna-decisions` | `https://ai-gateway.vercel.sh/v1/decisions` | `AI_GATEWAY_API_KEY` |
 | `openai` | `openai-decisions` | `gpt-6-luna` | `https://api.openai.com/v1/decisions` | `OPENAI_API_KEY` |
-| `gemini` | `gemini-decisions` | `gemini-decision-1` | `https://generativelanguage.googleapis.com/v1beta/decisions` | `GEMINI_API_KEY`, fallback `GOOGLE_API_KEY` |
+| `gemini` | `gemini-decisions` | `gemini-decision-2` | `https://generativelanguage.googleapis.com/v1beta/decisions` | `GEMINI_API_KEY`, fallback `GOOGLE_API_KEY` |
 | `cloudflare-workers-ai` | `cloudflare` | `typesafe/jev` | `https://api.cloudflare.com/client/v4/accounts/{account}/ai/run` | `CLOUDFLARE_API_TOKEN`, fallback `CLOUDFLARE_API_KEY` |
 | `opencode` | `system-one` | `jev-1.13` | `https://opencode.ai/zen/v1/systemone` | `OPENCODE_API_KEY` |
 | `llama.cpp` | `llama-cpp` | `local` | `http://127.0.0.1:8080` (server root) | `LLAMA_API_KEY` |
@@ -140,13 +140,17 @@ such alias, so its default stays pinned; pass `--model` when it adds another.
 
 `vercel-ai-gateway` aliases `vercel`, and `gemini-decisions` / `google-decisions`
 alias `gemini`. Note that `gemini` calls the native Gemini Decisions API
-(`gemini-decision-1`, calibrated probabilities, zero output tokens, no
+(`gemini-decision-2`, calibrated probabilities, zero output tokens, no
 `allowGenerated` opt-in), whereas `google` remains the generated `generateContent`
 preset (`allowGenerated: true`). An explicit `profile` selects a trusted
 named target; an explicit `provider` without a profile selects a fresh target
 and does not inherit another target's ambient model or endpoint. Otherwise,
 profile defaults and `DECISION_PROVIDER`, `DECISION_MODEL`, `DECISION_ENDPOINT`
 apply before preset defaults. See [selection precedence](decision-targets.md#standalone-defaults-and-overrides).
+For Gemini Decision 1 compatibility, set `model: "gemini-decision-1"` explicitly.
+Decision 2 allows `noul` probabilities from 0 through 1 and uses spread-aware
+score confidence. Recheck thresholds against labeled examples before migrating.
+
 Provider ultimately defaults to `typesafe`; `api` must match a named preset.
 `custom` requires **explicit request fields** `api`, `endpoint`, `model`:
 
@@ -443,7 +447,7 @@ Primary references recorded by those modules:
 - [OpenRouter SystemOne](https://openrouter.ai/docs/client-sdks/typescript/sdks/systemone/README.md) and [request schema](https://openrouter.ai/docs/client-sdks/typescript/models/decisionsrequest.md).
 - [Vercel decisions](https://vercel.com/docs/ai-gateway/modalities/decision) and [OpenAI Decisions compatibility](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions).
 - [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions.md) and [create decision reference](https://developers.openai.com/api/reference/resources/decisions/methods/create.md).
-- [Google Gemini Decisions API](https://aistudio.google.com/docs/decisions-api.md) and [Gemini Decision 1](https://aistudio.google.com/docs/models/gemini-decision-1.md).
+- [Google Gemini Decisions API](https://aistudio.google.com/docs/decisions-api.md) and [Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2.md).
 - Cloudflare [Clef](https://developers.cloudflare.com/workers-ai/models/clef/schema-input.json) and [Clef Flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/schema-input.json) input schemas.
 - [OpenCode Zen](https://opencode.ai/docs/zen/) and [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 - Anthropic [Messages](https://platform.claude.com/docs/en/api/messages/create) and [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
@@ -476,7 +480,7 @@ of input. Check `cacheReports` before interpreting zeros. Raw responses can
 supply cache details that aggregate gate logs omit. These totals cover only
 the records provided and can combine different models or gateways.
 
-For [Gemini Decision 1](https://aistudio.google.com/docs/pricing#gemini-decision),
+For [Gemini Decision 2](https://aistudio.google.com/docs/pricing#gemini-decision),
 put independent questions about the same state in a single question map.
 Shared input is billed once per request and each rubric adds input tokens.
 Context caching is unavailable. Repeated question bytes identify instructions

@@ -49,7 +49,7 @@ test('canonical presets, verified defaults and pure 15-provider discovery', () =
     provider: 'gemini',
     api: 'gemini-decisions',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
-    model: 'gemini-decision-1',
+    model: 'gemini-decision-2',
     key_env: 'GEMINI_API_KEY',
     auth: 'google',
   });
