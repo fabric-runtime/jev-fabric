@@ -2,10 +2,16 @@
 
 # jev-fabric 🧵
 
-Native process orchestration with typed, explicit Jev decisions. One small
-executable owns your processes, remembers what they said, and asks
-[Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev) a question
-**only when you tell it to**.
+Run and monitor processes, keep bounded logs, and ask a model for a typed
+decision **only when you tell it to**. Process commands work without a model or
+API key.
+
+**Why the name?** `jev-fabric` takes its name from
+[Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev), but the
+CLI has outgrown the name. Use [`decide`](#choosing-a-decision-provider) with
+OpenAI, Gemini, Typesafe Jev, SubQ Snap, local llama.cpp servers and
+[other providers](docs/decisions.md#registered-presets-and-routing).
+The original `jev` command still works for existing scripts.
 
 Written in TypeScript on [Bun](https://bun.sh), compiled into one executable, with
 every law of its pure core proven by [gdp-wired](https://github.com/monotykamary/gdp-wired).
@@ -19,12 +25,10 @@ Pi, Codex, Claude or any other harness.
 │
 ● agent watches for "ready", reads a bounded receipt, not 40 MB of logs
 │
-● one fuzzy call left? ask Jev: choice · noul · score, never free text
+● need a judgment? call decide with your provider and a typed question
 │
 ✓ typed answer → a branch you already wrote          no hidden inference
 ```
-
-**Your agent now has hands that don't get lost in the logs.**
 
 <img src="https://raw.githubusercontent.com/fabric-runtime/jev-fabric/main/static/demo.svg" alt="jev-fabric racing Wikipedia and playing Doom with typed Jev choices" width="100%" />
 
@@ -33,7 +37,7 @@ Pi, Codex, Claude or any other harness.
 Paste this into Codex, Claude Code or any coding agent:
 
 ```text
-Install jev-fabric with `curl -fsSL https://raw.githubusercontent.com/fabric-runtime/jev-fabric/main/install.sh | sh`, add its skill with `npx skills add fabric-runtime/jev-fabric`, then verify with `jev-fabric -- exec /bin/echo ready`. Don't make any Jev (network model) calls until I give you credentials and ask.
+Install jev-fabric with `curl -fsSL https://raw.githubusercontent.com/fabric-runtime/jev-fabric/main/install.sh | sh`, add its skill with `npx skills add fabric-runtime/jev-fabric`, then verify with `jev-fabric -- exec /bin/echo ready`. Only make model calls when I explicitly ask.
 ```
 
 That's it. The agent installs a checksum-verified release, learns the workflow
@@ -117,7 +121,7 @@ when you invoke a shell. Every child gets its own process group and a
 deadline; receipts keep 32 KiB tails, spools keep the first 1 MiB per stream,
 jobs keep their latest 64 events, and any loss is disclosed, never silent.
 
-**Timers are optional ceilings, not delays.** Work defaults to one hour, Jev to
+**Timers are optional ceilings, not delays.** Work defaults to one hour, model calls to
 30 s, `wait` and `follow` to 30 s and `watch` to 5 s. Override per call with
 `--timeout-ms N` before the command, or once with `JEV_FABRIC_TIMEOUT_MS`,
 `JEV_FABRIC_JEV_TIMEOUT_MS`, `JEV_FABRIC_WAIT_MS` and `JEV_FABRIC_WATCH_MS`.
@@ -144,10 +148,50 @@ Every root records its format (`.jev-fabric-store.json`), so different
 jev-fabric versions share it safely: a root written by a newer format is
 refused, never rewritten.
 
-## Typed decisions, on purpose
+## Choosing a decision provider
 
-Jev is a *System One* model: it answers structured questions with typed values
-in a few hundred milliseconds instead of generating text.
+Start with `decide` for new scripts. Pick a provider with `--provider`, put it
+in the request, or save a [named profile](docs/decision-targets.md).
+
+| Decision source | Provider presets |
+| --- | --- |
+| Native decision APIs | `openai`, `gemini`, `typesafe`, `subq` |
+| Hosted routes | `openrouter`, `vercel`, `vercel-evaluate`, `vercel-decisions`, `cloudflare-workers-ai`, `opencode` |
+| Local System One or token log probabilities | `llama-system-one`, `llama.cpp` |
+| Generated estimates (opt in with `allowGenerated`) | `anthropic`, `google` |
+
+Try the same question with two providers **offline**. `resolve-decision` shows
+the model, endpoint and credential variable without sending the request.
+
+```sh
+jev-fabric -- decision-providers
+cat > request.json <<'JSON'
+{
+  "state": {"tests": "passed"},
+  "questions": {
+    "healthy": {"type": "boolean", "instructions": "Did the tests pass?"}
+  }
+}
+JSON
+jev-fabric -- resolve-decision --provider gemini request.json
+jev-fabric -- resolve-decision --provider openai request.json
+```
+
+When you're ready to make a **billable call**, set the
+[provider's API key](docs/decisions.md#registered-presets-and-routing) and
+run, for example, `jev-fabric -- decide --provider gemini request.json 10000`.
+
+Check `status` before using the answer. A `boolean` question returns a
+probability, so your code chooses the threshold. Results preserve the original
+provider JSON, refusals and how each answer was obtained. See
+[Lossless decisions](docs/decisions.md) for image support, custom endpoints,
+exact numbers and client examples. In a session, `decide` and `jev` share one
+call and token budget.
+
+## Legacy `jev` command
+
+Use `jev` for scripts that expect the original `choice`, `noul` and `score`
+answer format. This example calls Typesafe Jev.
 
 ```sh
 export JEV_PROVIDER=typesafe
@@ -179,26 +223,6 @@ jev-fabric -- jev examples/native/request.json 10000         # one billed call
 [SubQ Snap](https://docs.subq.ai/) is a System One model with the same contract:
 `JEV_PROVIDER=subq` and `SUBQ_API_KEY` send the same request to
 `subq-snap-preview`. Through `decide` (`"provider": "subq"`) it also takes images.
-
-## Additive lossless decisions
-
-`decide` supports native decision APIs, opt-in generated estimates and local
-token-logprob readouts without changing legacy `jev`. Results retain provider
-JSON (`rawJson` preserves exact numeric text), refusals and provenance; missing
-distributions are never invented. Each call is its own HTTPS request, not the
-pooled legacy connection, and needs no curl.
-
-```sh
-jev-fabric -- decision-providers                 # registered presets, not live availability
-jev-fabric -- validate-decision request.json      # offline schema check
-jev-fabric -- decide --timeout-ms 30000 request.json 10000 # authorized model call
-```
-
-Inspect `status` and `budget`: `jev` and `decide` share the session budget. See
-[Lossless decisions](docs/decisions.md) for provider/image support, credentials,
-exact-number readers and Python/TypeScript examples. [Decision targets and
-profiles](docs/decision-targets.md) adds portable named targets, offline
-`resolve-decision`, CLI model flags and immutable client views sharing one budget.
 
 ## Sessions from Python or TypeScript
 
