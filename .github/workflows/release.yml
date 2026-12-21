@@ -16,7 +16,7 @@ jobs:
   build:
     # Cross-compile all 6 targets with Prism Forge + cargo-portable on Linux,
     # then assemble darwin-universal and ad-hoc sign on macOS.
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-large' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,7 +64,7 @@ jobs:
 
   macos-package:
     needs: build
-    runs-on: macos-latest
+    runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-macos' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,17 +106,17 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: instabox-medium
             archives: linux-x64
           - runner: ubuntu-22.04-arm
             archives: linux-arm64
-          - runner: macos-latest
+          - runner: instabox-macos
             archives: darwin-arm64 darwin-universal
           - runner: macos-15-intel
             archives: darwin-x64 darwin-universal
           - runner: windows-latest
             archives: win32-x64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.repository != 'fabric-runtime/jev-fabric' && (matrix.runner == 'instabox-medium' && 'ubuntu-22.04' || matrix.runner == 'instabox-macos' && 'macos-latest' || matrix.runner) || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -150,7 +150,7 @@ jobs:
 
   publish:
     needs: smoke
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-small' || 'ubuntu-latest' }}
     permissions:
       contents: write
     steps:
@@ -181,7 +181,8 @@ jobs:
 
   npm:
     needs: smoke
-    runs-on: ubuntu-latest
+    # npm Trusted Publishing (--provenance OIDC) requires GitHub cloud-hosted runners.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
