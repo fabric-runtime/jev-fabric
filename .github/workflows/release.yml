@@ -130,20 +130,21 @@ jobs:
           set -eux
           tag="${{ inputs.tag || github.ref_name }}"
           for platform in ${{ matrix.archives }}; do
-            rm -rf "$RUNNER_TEMP/x" && mkdir -p "$RUNNER_TEMP/x"
-            tar -xzf "dist/jev-fabric-$platform.tar.gz" -C "$RUNNER_TEMP/x"
-            grep -q "^jev-fabric ${tag#v} for $platform" "$RUNNER_TEMP/x/jev-fabric/BUILD-PROVENANCE"
+            rm -rf .smoke-tmp && mkdir -p .smoke-tmp
+            tar -xzf "dist/jev-fabric-$platform.tar.gz" -C .smoke-tmp
+            grep -q "^jev-fabric ${tag#v} for $platform" ".smoke-tmp/jev-fabric/BUILD-PROVENANCE"
             if [ "$RUNNER_OS" = "Windows" ]; then
-              bin="$RUNNER_TEMP/x/jev-fabric/bin/jev-fabric.exe"
+              bin=".smoke-tmp/jev-fabric/bin/jev-fabric.exe"
               "$bin" -- --version | grep -q "^${tag#v}-native"
               "$bin" -- capabilities | grep -q '"protocol":2'
             else
-              bin="$RUNNER_TEMP/x/jev-fabric/bin/jev-fabric"
+              bin=".smoke-tmp/jev-fabric/bin/jev-fabric"
               sh scripts/smoke.sh "$bin" "$tag"
               if [ "$RUNNER_OS" = "macOS" ]; then
                 codesign --verify --strict "$bin"
               fi
             fi
+            rm -rf .smoke-tmp
           done
 
   publish:
