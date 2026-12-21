@@ -1,0 +1,60 @@
+name: rust-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo directly"
+          fi
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run test:rust
+
+  rust-cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: messense/setup-cargo-portable@main
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          prepare: "true"
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo-portable directly"
+          fi
+      - name: Cross-compile and audit all Unix targets
+        run: node scripts/build-rust.mjs --all-targets --audit
+      - name: Smoke-test Linux x64 static musl binary
+        run: |
+          set -eux
+          bin=build/rust/linux-x64/jev-fabric
+          ls -lh build/rust/*/jev-fabric
+          "$bin" -- --version
+          "$bin" -- capabilities
+          "$bin" -- exec /bin/echo ok | grep -q '"stdout":"ok\\u000a"'
+          "$bin" -- validate examples/native/request.json >/dev/null
+          "$bin" -- __probe-http-init

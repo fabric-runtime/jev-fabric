@@ -18,7 +18,7 @@ const target = join(repo, 'docs', 'laws.md')
 
 // The same discovery as laws/run.ts.
 async function entries(): Promise<Entry[]> {
-  const files = readdirSync(lawsDir).filter((f) => f.endsWith('.ts') && !['kit.ts', 'run.ts'].includes(f)).sort()
+  const files = readdirSync(lawsDir).filter((f) => f.endsWith('.ts') && !['kit.ts', 'run.ts', 'rust-oracle.ts'].includes(f)).sort()
   const all: Entry[] = []
   for (const f of files) all.push(...((await import(join(lawsDir, f))).entries as Entry[]))
   return all

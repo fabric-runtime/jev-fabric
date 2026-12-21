@@ -1,0 +1,556 @@
+//! POSIX process-group supervisor (`src/proc/process.ts`), driven by `poll(2)`
+//! and a self-pipe for `SIGINT`, `SIGTERM`, and `SIGCHLD`.
+
+use std::ffi::CString;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use jev_core::report::{decode, Raw, Report, CANCELLED, STDERR_CUT, STDOUT_CUT, TIMED_OUT};
+use jev_core::result::{fail, CoreResult};
+
+use crate::sys::{self, SysError};
+
+pub const TAIL: usize = 32_768;
+const ARGS_MAX: usize = 64;
+const ARG_BYTES_MAX: usize = 4096;
+const TEXT_INPUT_MAX: usize = 131_072;
+const CWD_MAX: usize = 4096;
+pub const TIMEOUT_MAX_MS: u64 = 3_600_000;
+const TIMEOUT_EXIT: i32 = 124;
+const TERM_GRACE_MS: u64 = 500;
+const DRAIN_GRACE_MS: u64 = 100;
+const BACKSTOP_MS: u64 = 1000;
+
+pub const FAILED: &str = "native subprocess request failed";
+
+static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+static WAKE_R: AtomicI32 = AtomicI32::new(-1);
+static WAKE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    if sig == libc::SIGINT || sig == libc::SIGTERM {
+        INTERRUPT.store(sig, Ordering::SeqCst);
+    }
+    let w = WAKE_W.load(Ordering::Relaxed);
+    if w >= 0 {
+        let b: u8 = 1;
+        unsafe {
+            libc::write(w, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+pub fn install_signal_scope() {
+    if WAKE_R.load(Ordering::Acquire) >= 0 {
+        return;
+    }
+    if let Ok((r, w)) = sys::pipe_cloexec() {
+        let _ = sys::set_nonblock(r);
+        let _ = sys::set_nonblock(w);
+        WAKE_W.store(w, Ordering::Release);
+        WAKE_R.store(r, Ordering::Release);
+    }
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+    }
+}
+
+fn drain_wake() {
+    let r = WAKE_R.load(Ordering::Relaxed);
+    if r < 0 {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    loop {
+        let rc = unsafe { libc::read(r, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
+/// Circular buffer retaining the newest `limit` bytes of a stream.
+struct Tail {
+    limit: usize,
+    buf: Vec<u8>,
+    total: usize,
+    cut: bool,
+}
+
+impl Tail {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buf: Vec::new(),
+            total: 0,
+            cut: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.buf.is_empty() {
+            self.buf.resize(self.limit, 0);
+        }
+        if self.total.saturating_add(data.len()) > self.limit {
+            self.cut = true;
+        }
+        let mut i = 0;
+        while i < data.len() {
+            let at = self.total % self.limit;
+            let n = (data.len() - i).min(self.limit - at);
+            self.buf[at..at + n].copy_from_slice(&data[i..i + n]);
+            i += n;
+            self.total += n;
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        if self.total == 0 {
+            return Vec::new();
+        }
+        if self.total <= self.limit {
+            return self.buf[..self.total].to_vec();
+        }
+        let at = self.total % self.limit;
+        let mut out = Vec::with_capacity(self.limit);
+        out.extend_from_slice(&self.buf[at..]);
+        out.extend_from_slice(&self.buf[..at]);
+        out
+    }
+}
+
+fn spawn_in_group(
+    argv: &[String],
+    inherit_stdin: bool,
+    in_r: libc::c_int,
+    out_w: libc::c_int,
+    err_w: libc::c_int,
+    cwd: &str,
+) -> Result<libc::pid_t, SysError> {
+    let c_args: Vec<CString> = argv
+        .iter()
+        .map(|a| sys::cstring(a))
+        .collect::<Result<_, _>>()?;
+    let mut arg_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    arg_ptrs.push(std::ptr::null());
+    let c_cwd = if cwd.is_empty() {
+        None
+    } else {
+        Some(sys::cstring(cwd)?)
+    };
+
+    let (err_pipe_r, err_pipe_w) = sys::pipe_cloexec()?;
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let e = SysError::last();
+        sys::close_quietly(err_pipe_r);
+        sys::close_quietly(err_pipe_w);
+        return Err(e);
+    }
+
+    if pid == 0 {
+        // Child: async-signal-safe syscalls only.
+        unsafe {
+            libc::close(err_pipe_r);
+            libc::setpgid(0, 0);
+
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+
+            if !inherit_stdin && in_r >= 0 && in_r != 0 {
+                libc::dup2(in_r, 0);
+            }
+            if out_w != 1 {
+                libc::dup2(out_w, 1);
+            }
+            if err_w != 2 {
+                libc::dup2(err_w, 2);
+            }
+            if !inherit_stdin && in_r > 2 {
+                libc::close(in_r);
+            }
+            if out_w > 2 {
+                libc::close(out_w);
+            }
+            if err_w > 2 {
+                libc::close(err_w);
+            }
+
+            if let Some(ref dir) = c_cwd {
+                if libc::chdir(dir.as_ptr()) != 0 {
+                    let e = SysError::last().0;
+                    let bytes = e.to_ne_bytes();
+                    libc::write(err_pipe_w, bytes.as_ptr() as *const libc::c_void, 4);
+                    libc::_exit(127);
+                }
+            }
+
+            libc::execvp(arg_ptrs[0], arg_ptrs.as_ptr());
+            let e = SysError::last().0;
+            let bytes = e.to_ne_bytes();
+            libc::write(err_pipe_w, bytes.as_ptr() as *const libc::c_void, 4);
+            libc::_exit(127);
+        }
+    }
+
+    // Parent: ensure pgrp is established immediately, then read exec status.
+    unsafe {
+        libc::setpgid(pid, pid);
+    }
+    sys::close_quietly(err_pipe_w);
+
+    let mut err_buf = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        let rc = unsafe {
+            libc::read(
+                err_pipe_r,
+                err_buf[got..].as_mut_ptr() as *mut libc::c_void,
+                4 - got,
+            )
+        };
+        if rc < 0 {
+            if SysError::last().0 == libc::EINTR {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        got += rc as usize;
+    }
+    sys::close_quietly(err_pipe_r);
+
+    if got == 4 {
+        let child_errno = i32::from_ne_bytes(err_buf);
+        let _ = sys::waitpid(pid, true);
+        return Err(SysError(child_errno));
+    }
+
+    Ok(pid)
+}
+
+fn validate_request(argv: &[String], input: &[u8], timeout_ms: u64, cwd: &str) -> bool {
+    if cwd.len() > CWD_MAX || cwd.as_bytes().contains(&0) || (!cwd.is_empty() && !cwd.starts_with('/')) {
+        return false;
+    }
+    if argv.is_empty() || argv.len() > ARGS_MAX || argv[0].is_empty() {
+        return false;
+    }
+    if argv.iter().any(|a| a.as_bytes().contains(&0) || a.len() > ARG_BYTES_MAX) {
+        return false;
+    }
+    if input.len() > TEXT_INPUT_MAX {
+        return false;
+    }
+    (1..=TIMEOUT_MAX_MS).contains(&timeout_ms)
+}
+
+pub fn run_in(
+    argv: &[String],
+    input: &str,
+    timeout_ms: u64,
+    inherit_stdin: bool,
+    cwd: &str,
+) -> CoreResult<Report> {
+    install_signal_scope();
+    let input_bytes = input.as_bytes();
+    if !validate_request(argv, input_bytes, timeout_ms, cwd) {
+        return fail(libc::EINVAL, FAILED);
+    }
+    if INTERRUPT.load(Ordering::SeqCst) != 0 {
+        return fail(libc::EINTR, FAILED);
+    }
+
+    let (mut in_r, mut in_w) = if inherit_stdin {
+        (-1, -1)
+    } else {
+        match sys::pipe_cloexec() {
+            Ok(p) => p,
+            Err(e) => return fail(e.0, FAILED),
+        }
+    };
+    let (mut out_r, out_w) = match sys::pipe_cloexec() {
+        Ok(p) => p,
+        Err(e) => {
+            sys::close_quietly(in_r);
+            sys::close_quietly(in_w);
+            return fail(e.0, FAILED);
+        }
+    };
+    let (mut err_r, err_w) = match sys::pipe_cloexec() {
+        Ok(p) => p,
+        Err(e) => {
+            sys::close_quietly(in_r);
+            sys::close_quietly(in_w);
+            sys::close_quietly(out_r);
+            sys::close_quietly(out_w);
+            return fail(e.0, FAILED);
+        }
+    };
+
+    let pid = match spawn_in_group(argv, inherit_stdin, in_r, out_w, err_w, cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            sys::close_quietly(in_r);
+            sys::close_quietly(in_w);
+            sys::close_quietly(out_r);
+            sys::close_quietly(out_w);
+            sys::close_quietly(err_r);
+            sys::close_quietly(err_w);
+            return fail(e.0, FAILED);
+        }
+    };
+
+    sys::close_quietly(in_r);
+    in_r = -1;
+    let _ = in_r;
+    sys::close_quietly(out_w);
+    sys::close_quietly(err_w);
+
+    if in_w >= 0 {
+        if input_bytes.is_empty() {
+            sys::close_quietly(in_w);
+            in_w = -1;
+        } else if let Err(e) = sys::set_nonblock(in_w) {
+            sys::kill_group(pid, libc::SIGKILL);
+            let _ = sys::waitpid(pid, true);
+            sys::close_quietly(in_w);
+            sys::close_quietly(out_r);
+            sys::close_quietly(err_r);
+            return fail(e.0, FAILED);
+        }
+    }
+    let _ = sys::set_nonblock(out_r);
+    let _ = sys::set_nonblock(err_r);
+
+    let mut out_tail = Tail::new(TAIL);
+    let mut err_tail = Tail::new(TAIL);
+    let mut flags: u32 = 0;
+    let mut code: i32 = 0;
+    let mut status: libc::c_int = 0;
+    let mut reaped = false;
+    let mut sent = 0usize;
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut term_at: Option<Instant> = None;
+    let mut exited_at: Option<Instant> = None;
+
+    let wake_r = WAKE_R.load(Ordering::Relaxed);
+    let mut read_buf = [0u8; 16384];
+
+    while !reaped || out_r >= 0 || err_r >= 0 {
+        drain_wake();
+        let now = Instant::now();
+
+        let sig = INTERRUPT.load(Ordering::SeqCst);
+        if !reaped && sig != 0 && (flags & CANCELLED) == 0 {
+            flags |= CANCELLED;
+            code = 128 + sig;
+            sys::kill_group(pid, libc::SIGTERM);
+            term_at = Some(now);
+        } else if let Some(t0) = term_at {
+            if !reaped && now.duration_since(t0) >= Duration::from_millis(TERM_GRACE_MS) {
+                sys::kill_group(pid, libc::SIGKILL);
+                term_at = None;
+            }
+        }
+
+        if !reaped && now >= deadline && (flags & (TIMED_OUT | CANCELLED)) == 0 {
+            flags |= TIMED_OUT;
+            code = TIMEOUT_EXIT;
+            sys::kill_group(pid, libc::SIGKILL);
+        }
+
+        if !reaped {
+            match sys::waitpid(pid, false) {
+                Ok((wpid, st)) if wpid == pid => {
+                    reaped = true;
+                    status = st;
+                    exited_at = Some(Instant::now());
+                    sys::kill_group(pid, libc::SIGKILL);
+                    if in_w >= 0 {
+                        sys::close_quietly(in_w);
+                        in_w = -1;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    sys::kill_group(pid, libc::SIGKILL);
+                    sys::close_quietly(in_w);
+                    sys::close_quietly(out_r);
+                    sys::close_quietly(err_r);
+                    return fail(e.0, FAILED);
+                }
+            }
+        }
+
+        if let Some(ex) = exited_at {
+            if Instant::now().duration_since(ex) > Duration::from_millis(DRAIN_GRACE_MS) {
+                if out_r >= 0 {
+                    flags |= STDOUT_CUT;
+                }
+                if err_r >= 0 {
+                    flags |= STDERR_CUT;
+                }
+                break;
+            }
+        }
+
+        if reaped && out_r < 0 && err_r < 0 {
+            break;
+        }
+
+        let mut poll_ms: i32 = BACKSTOP_MS as i32;
+        let now2 = Instant::now();
+        if !reaped {
+            if (flags & (TIMED_OUT | CANCELLED)) == 0 {
+                let rem = deadline.saturating_duration_since(now2).as_millis() as i32;
+                poll_ms = poll_ms.min(rem);
+            }
+            if let Some(t0) = term_at {
+                let rem = (t0 + Duration::from_millis(TERM_GRACE_MS))
+                    .saturating_duration_since(now2)
+                    .as_millis() as i32;
+                poll_ms = poll_ms.min(rem);
+            }
+        } else if let Some(ex) = exited_at {
+            let rem = (ex + Duration::from_millis(DRAIN_GRACE_MS + 1))
+                .saturating_duration_since(now2)
+                .as_millis() as i32;
+            poll_ms = poll_ms.min(rem);
+        }
+        if poll_ms < 0 {
+            poll_ms = 0;
+        }
+
+        let mut pfds = [
+            libc::pollfd { fd: wake_r, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: out_r, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: err_r, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: in_w, events: libc::POLLOUT, revents: 0 },
+        ];
+        let nfds = if in_w >= 0 { 4 } else { 3 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
+        if rc < 0 {
+            if SysError::last().0 == libc::EINTR {
+                continue;
+            }
+        }
+
+        if out_r >= 0 && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                let n = unsafe {
+                    libc::read(out_r, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
+                };
+                if n > 0 {
+                    out_tail.push(&read_buf[..n as usize]);
+                    if out_tail.cut {
+                        flags |= STDOUT_CUT;
+                    }
+                } else if n == 0 {
+                    sys::close_quietly(out_r);
+                    out_r = -1;
+                    break;
+                } else {
+                    let e = SysError::last().0;
+                    if e == libc::EAGAIN || e == libc::EWOULDBLOCK {
+                        break;
+                    }
+                    if e == libc::EINTR {
+                        continue;
+                    }
+                    sys::close_quietly(out_r);
+                    out_r = -1;
+                    break;
+                }
+            }
+        }
+
+        if err_r >= 0 && (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                let n = unsafe {
+                    libc::read(err_r, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
+                };
+                if n > 0 {
+                    err_tail.push(&read_buf[..n as usize]);
+                    if err_tail.cut {
+                        flags |= STDERR_CUT;
+                    }
+                } else if n == 0 {
+                    sys::close_quietly(err_r);
+                    err_r = -1;
+                    break;
+                } else {
+                    let e = SysError::last().0;
+                    if e == libc::EAGAIN || e == libc::EWOULDBLOCK {
+                        break;
+                    }
+                    if e == libc::EINTR {
+                        continue;
+                    }
+                    sys::close_quietly(err_r);
+                    err_r = -1;
+                    break;
+                }
+            }
+        }
+
+        if in_w >= 0 && (pfds[3].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+            let n = unsafe {
+                libc::write(
+                    in_w,
+                    input_bytes[sent..].as_ptr() as *const libc::c_void,
+                    input_bytes.len() - sent,
+                )
+            };
+            if n > 0 {
+                sent += n as usize;
+                if sent >= input_bytes.len() {
+                    sys::close_quietly(in_w);
+                    in_w = -1;
+                }
+            } else if n < 0 {
+                let e = SysError::last().0;
+                if e != libc::EAGAIN && e != libc::EWOULDBLOCK && e != libc::EINTR {
+                    sys::close_quietly(in_w);
+                    in_w = -1;
+                }
+            }
+        }
+    }
+
+    sys::close_quietly(in_w);
+    sys::close_quietly(out_r);
+    sys::close_quietly(err_r);
+
+    if (flags & (TIMED_OUT | CANCELLED)) == 0 {
+        code = sys::exit_code(status);
+    }
+
+    let stdout = String::from_utf8_lossy(&out_tail.into_bytes()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_tail.into_bytes()).into_owned();
+    Ok(decode(Raw {
+        code,
+        flags,
+        stdout,
+        stderr,
+    }))
+}

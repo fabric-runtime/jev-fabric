@@ -1,0 +1,20 @@
+[package]
+name = "jev-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dev-only FFI & stdio oracle holding native gdp-wired laws to Rust jev-core"
+publish = false
+
+[lib]
+name = "jev_oracle"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "jev-oracle"
+path = "src/main.rs"
+
+[dependencies]
+jev-core = { path = "../jev-core" }
+jev-fabric = { path = "../jev-fabric", default-features = false }

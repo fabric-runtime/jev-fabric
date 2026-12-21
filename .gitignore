@@ -16,3 +16,6 @@ npm-out/
 __pycache__/
 *.py[cod]
 *.bun-build
+target/
+.native-cache/
+

@@ -7,6 +7,7 @@ import {bool, fun, min, nat, rule, when} from 'gdp-wired'
 import * as T from '../src/time/core.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {rand} from './kit.ts'
+import {RUST_LAWS, rustCall} from './rust-oracle.ts'
 
 // TimeCore.parsed / checked: a value was given (`given`) and is `ms`; the
 // operation admits 1..max. The answer is a limit (`ok`, `limit`) or the refusal.
@@ -30,6 +31,10 @@ const draw = (r: (n: number) => number) => ({given: r(4) !== 0, ms: [0, 1, 2, 35
 const parsedHeld = () =>
   parsed.compare(
     ({given, ms}, {max}) => {
+      if (RUST_LAWS) {
+        const r = rustCall<{ok: boolean; value?: number}>({op: 'time.parsed', given, ms, max})
+        return {ok: r.ok, limit: r.ok ? r.value! : 0}
+      }
       const r = T.parsed(given ? ms : null, max)
       return {ok: r.ok, limit: r.ok ? r.value : 0}
     },
@@ -48,7 +53,12 @@ function parseHeld(): Agreement {
       const trimmed = raw.replace(/^0+/, '')
       const value = [...trimmed].length <= 8 ? T.readU32(trimmed) : null
       const want = parsed.run({given: value !== null, ms: value ?? 0}, {max})
-      const got = T.parse(raw, max)
+      const got = RUST_LAWS
+        ? (() => {
+            const r = rustCall<{ok: boolean; value?: number; code?: number; message?: string}>({op: 'time.parse', raw, max})
+            return r.ok ? ({ok: true as const, value: r.value!}) : ({ok: false as const, error: {code: r.code!, message: r.message!}})
+          })()
+        : T.parse(raw, max)
       if (got.ok !== want.ok || (got.ok && got.value !== want.limit)) return {checked, failure: `parse(${JSON.stringify(raw)}, ${max})`}
       if (!got.ok && got.error.code !== 2) return {checked, failure: `parse(${JSON.stringify(raw)}) refused with ${got.error.code}`}
       checked++
@@ -73,6 +83,10 @@ const configHeld = () =>
     ({set, parsedOk, parsedMs, fallback}, {max}) => {
       // The raw text: "" when unset; else a number that parses to parsedMs, or junk.
       const raw = !set ? '' : parsedOk && parsedMs >= 1 && parsedMs <= max ? String(parsedMs) : 'junk'
+      if (RUST_LAWS) {
+        const r = rustCall<{ok: boolean; value?: number}>({op: 'time.config', raw, fallback, max})
+        return {ok: r.ok, limit: r.ok ? r.value! : parsedMs}
+      }
       const r = T.config(raw, fallback, max)
       return {ok: r.ok, limit: r.ok ? r.value : parsedMs}
     },
@@ -111,10 +125,16 @@ const budgetHeld = () =>
   budget.compare(
     {
       // The budget started at clock 1000; the clock is 1000 + elapsed.
-      init: ({duration}) => ({elapsed: 0, left: T.remaining({started: 1000, duration}, 1000)}),
+      init: ({duration}) => ({
+        elapsed: 0,
+        left: RUST_LAWS ? rustCall<{left: number}>({op: 'time.remaining', started: 1000, duration, now: 1000}).left : T.remaining({started: 1000, duration}, 1000),
+      }),
       step: ({duration}, st, {dt}) => {
         const now = 1000 + (st.elapsed as number) + dt
-        return {elapsed: now - 1000, left: T.remaining({started: 1000, duration}, now)}
+        return {
+          elapsed: now - 1000,
+          left: RUST_LAWS ? rustCall<{left: number}>({op: 'time.remaining', started: 1000, duration, now}).left : T.remaining({started: 1000, duration}, now),
+        }
       },
     },
     {trials: 400, depth: 12, bound: 50, params: (r) => ({duration: r(200)})},
@@ -131,10 +151,15 @@ const capLaws = (f: ReturnType<typeof capFun>) => [
   f.law('never above what is left', () => [], ({ms}, {left}) => ms.atMost(left)),
 ]
 const capHeld = () =>
-  capFun().compare(({left, local}) => ({ms: T.cap(left, local)}), {
-    trials: 4000,
-    draw: (r) => ({left: [0, 1, 99, 100, 101, 2 ** 32 - 1, 2 ** 32 + 1, r(10 ** 12)][r(8)]!, local: [0, 1, 100, 3600000, 2 ** 32 - 1][r(5)]!}),
-  })
+  capFun().compare(
+    ({left, local}) => ({
+      ms: RUST_LAWS ? rustCall<{ms: number}>({op: 'time.cap', left, local}).ms : T.cap(left, local),
+    }),
+    {
+      trials: 4000,
+      draw: (r) => ({left: [0, 1, 99, 100, 101, 2 ** 32 - 1, 2 ** 32 + 1, r(10 ** 12)][r(8)]!, local: [0, 1, 100, 3600000, 2 ** 32 - 1][r(5)]!}),
+    },
+  )
 
 export const entries: Entry[] = [
   {

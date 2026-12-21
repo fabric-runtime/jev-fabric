@@ -8,9 +8,15 @@ import {readdirSync} from 'node:fs'
 import type {Entry, Row} from './kit.ts'
 import {run} from './kit.ts'
 
+const RUST_PORTED = new Set(['time.ts', 'store.ts', 'codec.ts'])
+
 export async function allRows(): Promise<Row[]> {
   const dir = new URL('.', import.meta.url).pathname
-  const files = readdirSync(dir).filter((f) => f.endsWith('.ts') && !['kit.ts', 'run.ts'].includes(f)).sort()
+  const rustOnly = process.env.JEV_LAWS_TARGET === 'rust'
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith('.ts') && !['kit.ts', 'run.ts', 'rust-oracle.ts'].includes(f))
+    .filter((f) => !rustOnly || RUST_PORTED.has(f))
+    .sort()
   const entries: Entry[] = []
   for (const f of files) entries.push(...((await import(`./${f}`)).entries as Entry[]))
   return entries.flatMap(run)

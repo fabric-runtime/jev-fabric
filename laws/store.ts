@@ -12,6 +12,7 @@ import * as Host from '../src/store/host.ts'
 import * as Store from '../src/store/core.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {rand} from './kit.ts'
+import {RUST_LAWS, rustCall} from './rust-oracle.ts'
 
 const MARKERS = ['none', 'unreadable', 'zero', 'current', 'newer'] as const
 
@@ -54,7 +55,12 @@ function decideHeld(): Agreement {
   for (const variant of [0, 1, 2, 3, 4, 5, 6]) {
     const a = decideFun().compare(({marker, mutating, created}) => {
       const texts = TEXT[marker]
-      return asDecided(Store.decide((created ? '+' : '=') + texts[variant % texts.length]!, mutating))
+      const answer = (created ? '+' : '=') + texts[variant % texts.length]!
+      if (RUST_LAWS) {
+        const d = rustCall<{d: string}>({op: 'store.decide', answer, mutating})
+        return {adopt: d.d === 'adopt', refuse: d.d === 'refuse'}
+      }
+      return asDecided(Store.decide(answer, mutating))
     })
     if (a.failure) return a
     checked += a.checked
@@ -72,10 +78,19 @@ const versionLaws = (f: ReturnType<typeof versionFun>) => [
   f.law('store 0 is not a format any release wrote', ({n}) => [n.eq(0)], ({refuse}) => refuse),
 ]
 const versionHeld = () =>
-  versionFun().compare(({n}) => ({accept: Store.versioned(n, String(n)).d === 'accept', refuse: Store.versioned(n, String(n)).d === 'refuse'}), {
-    trials: 3000,
-    draw: (r) => ({n: [0, 1, 2, 3, 2 ** 32, 281474976710655, r(10 ** 9)][r(7)]!}),
-  })
+  versionFun().compare(
+    ({n}) => {
+      if (RUST_LAWS) {
+        const d = rustCall<{d: string}>({op: 'store.versioned', n, shown: String(n)})
+        return {accept: d.d === 'accept', refuse: d.d === 'refuse'}
+      }
+      return {accept: Store.versioned(n, String(n)).d === 'accept', refuse: Store.versioned(n, String(n)).d === 'refuse'}
+    },
+    {
+      trials: 3000,
+      draw: (r) => ({n: [0, 1, 2, 3, 2 ** 32, 281474976710655, r(10 ** 9)][r(7)]!}),
+    },
+  )
 
 // The real host on real roots: a refused home's marker is never touched by
 // any check, read or writing; an unmarked one gains the marker exactly when
@@ -97,7 +112,12 @@ function hostHeld(): Agreement {
         if (kind !== 'none') writeFileSync(join(home, '.jev-fabric-store.json'), text, {mode: 0o600})
       }
       process.env.JEV_FABRIC_HOME = home
-      const got = Host.storeAttempt(mutating)
+      const got = RUST_LAWS
+        ? (() => {
+            const r = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'store.hostAttempt', home, mutating})
+            return r.ok ? ({ok: true as const, value: undefined}) : ({ok: false as const, error: {code: r.code!, message: r.message!}})
+          })()
+        : Host.storeAttempt(mutating)
       const want = decideFun().run({marker: kind, mutating, created: fresh})
       const marker = join(home, '.jev-fabric-store.json')
       const after = existsSync(marker) ? readFileSync(marker, 'utf8') : null
