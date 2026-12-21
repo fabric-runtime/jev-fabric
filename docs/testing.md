@@ -44,6 +44,8 @@ scheduling, or TLS, so those keep their integration and conformance tests.
 `test/conformance/` is a black-box suite of the executable: every CLI verb,
 the `serve` protocol and the on-disk store. `JEV_FABRIC_BIN` names the binary
 under test (`bun run test:conformance` sets it to `build/rust/jev-fabric`).
+That build requires [Prism Forge](https://forge.prismsdk.dev/) on macOS and
+Linux x86-64 unless `CI=true` or `JEV_FABRIC_RUST_BUILDER=cargo` is set.
 `test/rust/vertical.test.ts` and `test/rust/windows.test.ts` cover additional
 native runtime guarantees across Unix and Windows.
 

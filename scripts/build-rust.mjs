@@ -9,9 +9,20 @@
  *   node scripts/build-rust.mjs --host-only
  *   node scripts/build-rust.mjs --all-targets --audit
  *   node scripts/build-rust.mjs --target win32-x64 --audit
+ *
+ * Prism Forge is required for local builds on macOS and Linux x86-64: a missing
+ * Forge or a failed Forge build for the host stops here, with LLVM fallback
+ * disabled. A cross-target Forge cannot build falls back to cargo-portable.
+ * JEV_FABRIC_RUST_BUILDER selects the compiler:
+ *   auto (default)  the rule above; under CI=true and on other hosts, Forge when
+ *                   it is installed and works, otherwise Cargo
+ *   cargo           never Forge (also --no-forge or JEV_FABRIC_NO_FORGE=1)
+ *   forge           the rule above on every macOS and Linux host, CI included
+ * Windows targets always build with cargo-portable's LLVM toolchain.
  */
 import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -67,11 +78,36 @@ function commandVersion(cmdPath, args = ["--version"]) {
   return (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "ok";
 }
 
+function fail(message, status = 1) {
+  console.error(message);
+  process.exit(status);
+}
+
+const isWin = process.platform === "win32";
+
+function resolveBuilderMode() {
+  if (options["no-forge"] || process.env.JEV_FABRIC_NO_FORGE === "1") return "cargo";
+  const mode = process.env.JEV_FABRIC_RUST_BUILDER || "auto";
+  if (!["auto", "cargo", "forge"].includes(mode)) {
+    fail(`JEV_FABRIC_RUST_BUILDER must be auto, cargo or forge (got ${JSON.stringify(mode)})`, 2);
+  }
+  if (mode === "forge" && isWin) {
+    fail("JEV_FABRIC_RUST_BUILDER=forge is not supported on Windows hosts; use cargo or auto", 2);
+  }
+  return mode;
+}
+
 function resolvePrismForge() {
-  if (options["no-forge"] || process.env.JEV_FABRIC_NO_FORGE === "1") return undefined;
-  for (const name of ["rforge", "forge"]) {
-    const bin = resolveExecutable(name);
-    if (!bin) continue;
+  const installed = join(process.env.FORGE_HOME || join(homedir(), ".forge"), "bin");
+  const candidates = [
+    resolveExecutable("rforge"),
+    resolveExecutable("forge"),
+    join(installed, "rforge"),
+    join(installed, "forge"),
+  ];
+  for (const bin of candidates) {
+    if (!bin || !existsSync(bin)) continue;
+    // Foundry also ships a `forge`; only Prism Forge answers --forge-version.
     const res = spawnSync(bin, ["--forge-version"], { encoding: "utf8" });
     if (!res.error && res.status === 0 && /forge/i.test(res.stdout || res.stderr || "")) {
       const version = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "forge";
@@ -79,6 +115,23 @@ function resolvePrismForge() {
     }
   }
   return undefined;
+}
+
+/** The Forge to build with, or undefined for Cargo. Exits if a required Forge is missing. */
+function selectForge(mode, required) {
+  if (mode === "cargo" || isWin) return undefined;
+  const found = resolvePrismForge();
+  if (!found && required) {
+    fail(`Prism Forge is required to build jev-fabric on ${process.platform}-${process.arch}, and was not found
+on PATH or in \${FORGE_HOME:-~/.forge}/bin.
+
+Install it (https://forge.prismsdk.dev), then run this again:
+  curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+${process.platform === "darwin" && process.arch === "x64" ? "Intel Macs have no prebuilt Forge: build it from source (https://github.com/0xtlt/forge#from-source).\n" : ""}
+Or build with Cargo instead:
+  JEV_FABRIC_RUST_BUILDER=cargo bun run build`);
+  }
+  return found;
 }
 
 function cargoPortableEnv(cargoExec, triple) {
@@ -111,11 +164,14 @@ function copyArtifact(src, dst, isExe) {
 }
 
 const cargoBin = resolveExecutable("cargo");
-if (!cargoBin) {
-  console.error("cargo not found on PATH");
-  process.exit(1);
-}
-const prismForge = resolvePrismForge();
+if (!cargoBin) fail("cargo not found on PATH");
+const builderMode = resolveBuilderMode();
+const inCi = Boolean(process.env.CI) && !["0", "false"].includes(process.env.CI);
+const forgeRequired =
+  builderMode === "forge" ||
+  (builderMode === "auto" &&
+    !inCi &&
+    (process.platform === "darwin" || (process.platform === "linux" && process.arch === "x64")));
 const cargoPortableBin = resolveExecutable("cargo-portable");
 const cargoPortableVersion = cargoPortableBin ? commandVersion(cargoBin, ["portable", "--version"]) : undefined;
 const rustcVersion = commandVersion(resolveExecutable("rustc"), ["--version"]);
@@ -124,27 +180,34 @@ const cargoTargetDir = process.env.CARGO_TARGET_DIR || join(root, "target");
 const pkgArgs = ["-p", "jev-fabric"];
 
 if (options["host-only"] || (!options["all-targets"] && !(options.target && options.target.length > 0))) {
-  const isWin = process.platform === "win32";
   const hostExt = isWin ? ".exe" : "";
-  const builder = prismForge && !isWin
-    ? { bin: prismForge.bin, label: prismForge.version }
-    : { bin: cargoBin, label: rustcVersion || "cargo" };
-
   const args = ["build", "--release", ...pkgArgs];
-  const res = spawnSync(builder.bin, args, {
-    cwd: root,
-    env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
-    stdio: "inherit",
-  });
-  if (res.error || res.status !== 0) {
-    process.exit(res.status ?? 1);
+  const hostEnv = { ...process.env, CARGO_TARGET_DIR: cargoTargetDir };
+  let forge = selectForge(builderMode, forgeRequired);
+  if (forge) {
+    const res = spawnSync(forge.bin, args, {
+      cwd: root,
+      env: { ...hostEnv, FORGE_NO_LLVM_FALLBACK: "1" },
+      stdio: "inherit",
+    });
+    if (res.error || res.status !== 0) {
+      if (forgeRequired) {
+        fail("forge build failed; set JEV_FABRIC_RUST_BUILDER=cargo to build with Cargo instead", res.status ?? 1);
+      }
+      console.warn("forge build failed; falling back to cargo build");
+      forge = undefined;
+    }
+  }
+  if (!forge) {
+    const res = spawnSync(cargoBin, args, { cwd: root, env: hostEnv, stdio: "inherit" });
+    if (res.error || res.status !== 0) process.exit(res.status ?? 1);
   }
 
   const builtBin = join(cargoTargetDir, "release", `jev-fabric${hostExt}`);
   const outBin = join(outdir, `jev-fabric${hostExt}`);
   copyArtifact(builtBin, outBin, isWin);
   const sizeKb = (statSync(outBin).size / 1024).toFixed(1);
-  console.log(`jev-fabric ready (${builder.label}, host-only): ${outBin} (${sizeKb} KiB)`);
+  console.log(`jev-fabric ready (${forge?.version ?? rustcVersion ?? "cargo"}, host-only): ${outBin} (${sizeKb} KiB)`);
   process.exit(0);
 }
 
@@ -160,10 +223,14 @@ const requested = options["all-targets"]
     });
 
 if (!cargoPortableVersion) {
-  console.error("`cargo-portable` is required for cross-target builds");
-  process.exit(1);
-}
+  fail(`cargo-portable is required for cross-target builds and was not found on PATH.
 
+Install it (https://github.com/messense/cargo-portable), then run this again:
+  cargo install --locked cargo-portable`);
+}
+const prismForge = requested.some((t) => t.forgeSupported) ? selectForge(builderMode, forgeRequired) : undefined;
+
+const hostId = `${process.platform}-${process.arch}`;
 const summary = [];
 for (const target of requested) {
   const targetOutDir = join(outdir, target.id);
@@ -173,6 +240,7 @@ for (const target of requested) {
 
   let usedBackend = "cargo-portable";
   let compiled = false;
+  const mustUseForge = forgeRequired && target.id === hostId;
 
   if (prismForge && target.forgeSupported) {
     const portableEnv = cargoPortableEnv(cargoBin, target.triple);
@@ -182,16 +250,25 @@ for (const target of requested) {
         ["build", "--release", "--target", target.triple, "-p", "jev-fabric"],
         {
           cwd: root,
-          env: { ...portableEnv, CARGO_TARGET_DIR: cargoTargetDir },
+          env: { ...portableEnv, CARGO_TARGET_DIR: cargoTargetDir, FORGE_NO_LLVM_FALLBACK: "1" },
           stdio: "inherit",
         },
       );
       if (!forgeRes.error && forgeRes.status === 0 && existsSync(targetArtifact)) {
         compiled = true;
         usedBackend = `${prismForge.version}+cargo-portable`;
+      } else if (mustUseForge) {
+        fail(
+          `forge build failed for ${target.id}; set JEV_FABRIC_RUST_BUILDER=cargo to build with cargo-portable alone`,
+          forgeRes.status || 1,
+        );
       } else {
         console.warn(`forge build failed for ${target.id}; falling back to cargo portable build`);
       }
+    } else if (mustUseForge) {
+      fail(`cargo portable env failed for ${target.id}`);
+    } else {
+      console.warn(`cargo portable env failed for ${target.id}; falling back to cargo portable build`);
     }
   }
 

@@ -91,10 +91,17 @@ Requires Rust (stable toolchain).
 
 ```sh
 cargo build --release -p jev-fabric     # → target/release/jev-fabric
-# Or with Forge + cargo-portable and artifact audit:
-node scripts/build-rust.mjs --audit     # → build/rust/jev-fabric
+# Or with Forge:
+node scripts/build-rust.mjs             # → build/rust/jev-fabric
 build/rust/jev-fabric -- --help
+# All 6 targets with Forge + cargo-portable, each artifact audited:
+node scripts/build-rust.mjs --all-targets --audit
 ```
+
+On macOS and Linux x86-64 the script requires [Prism Forge](https://forge.prismsdk.dev/)
+and stops with install instructions when it is missing. Set
+`JEV_FABRIC_RUST_BUILDER=cargo` to build with Cargo instead. With `CI=true`,
+Forge is optional.
 
 </details>
 
