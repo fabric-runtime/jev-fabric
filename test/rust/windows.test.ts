@@ -172,8 +172,8 @@ describe('rust windows vertical slice', () => {
     const prov = await runBin(['decision-providers']);
     expect([prov.code, prov.err]).toEqual([0, '']);
     const list = JSON.parse(prov.out);
-    expect(Array.isArray(list.providers)).toBe(true);
-    expect(list.providers.some((p: any) => p.provider === 'gemini')).toBe(true);
+    expect(Array.isArray(list)).toBe(true);
+    expect(list.some((p: any) => p.provider === 'gemini')).toBe(true);
 
     const reqPath = join(ROOT, 'decision-req.json');
     writeFileSync(reqPath, JSON.stringify({
@@ -183,8 +183,8 @@ describe('rust windows vertical slice', () => {
     const res = await runBin(['resolve-decision', '--provider', 'gemini', reqPath]);
     expect([res.code, res.err]).toEqual([0, '']);
     const resolved = JSON.parse(res.out);
-    expect(resolved.provider).toBe('gemini');
-    expect(resolved.api).toBe('gemini-decisions');
+    expect(resolved.target.provider).toBe('gemini');
+    expect(resolved.target.api).toBe('gemini-decisions');
   });
 
   test('durable jobs (start, status, wait, events, read, interactive write/close-input, stop) work on Windows', async () => {

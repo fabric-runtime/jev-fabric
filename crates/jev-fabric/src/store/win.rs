@@ -19,8 +19,11 @@ use jev_core::result::{fail, CoreResult, ErrInfo};
 use jev_core::store as policy;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
-    ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
+    ERROR_PATH_NOT_FOUND, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, GetFileInformationByHandle, LockFileEx, MoveFileExW,
@@ -32,7 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
 };
 
 const ID_LEN: usize = 32;
@@ -464,12 +467,24 @@ pub fn spawn_detached(argv: &[String]) -> CoreResult<()> {
         if argv.is_empty() {
             return Err(EINVAL);
         }
+        // Prevent the detached worker from inheriting our caller's piped
+        // stdin/stdout/stderr handles (otherwise callers like `Bun.spawn` or
+        // `subprocess.run` waiting for EOF on `start`'s stdout hang until the
+        // detached worker exits).
+        unsafe {
+            for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(std_id);
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
         Command::new(&argv[0])
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|_| EIO)?;
         Ok(())
