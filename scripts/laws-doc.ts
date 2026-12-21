@@ -125,7 +125,7 @@ if (process.argv.includes('--check')) {
   try {
     current = readFileSync(target, 'utf8')
   } catch {}
-  if (current !== text) {
+  if (current.replace(/\r\n/g, '\n') !== text) {
     console.error('docs/laws.md is stale: run `bun run laws:doc`')
     process.exit(1)
   }
