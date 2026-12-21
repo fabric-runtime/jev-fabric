@@ -1,5 +1,10 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.3
+
+- Updated [`gdp-wired`](https://github.com/monotykamary/gdp-wired) to `v0.73.0` and re-proved all 303 laws (`bun run laws`).
+- Source builds with `scripts/build-rust.mjs` now require [Prism Forge](https://forge.prismsdk.dev/) on macOS and Linux x86-64, with LLVM fallback disabled. Set `JEV_FABRIC_RUST_BUILDER=cargo` to build with Cargo. Forge stays optional under `CI=true`, and a cross-target that Forge cannot build falls back to `cargo-portable`.
+
 ## Changes in 0.11.2
 
 - **100% Native Rust `gdp-wired` laws (`crates/jev-laws`)**: Migrated all 303 formal policy law rows to [`gdp-wired` `v0.72.2`](https://github.com/monotykamary/gdp-wired)'s Native Rust SDK (`gdp_rule!`, `gdp_fun!`, `#[derive(GdpChoice)]`, and `RuleBuilder` with ghost map sums), verified with zero solver trust by `gdp-wired-kernel` and held directly in-process against `crates/jev-core` and `crates/jev-fabric`.
