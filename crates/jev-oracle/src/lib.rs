@@ -4,7 +4,9 @@
 use std::sync::{Mutex, OnceLock};
 
 use jev_core::codec::{self, field, Json};
+use jev_core::jev_client::{self, Client as JevClient, EvalStep, Settings as JevSettings};
 use jev_core::jev_core as jev_policy;
+use jev_core::jev_http;
 use jev_core::jobs as jobs_core;
 use jev_core::monitor as monitor_core;
 use jev_core::print::{boolean, quote};
@@ -755,12 +757,221 @@ fn handle(req: &Json) -> String {
             let left = u64_field(req, "left").unwrap_or(0);
             format!("{{\"lifetime\":{}}}", serve_core::child_lifetime(requested, left))
         }
+        "jev.walk" => {
+            let remaining = u64_field(req, "remaining").unwrap_or(0);
+            let evaluations = u64_field(req, "evaluations").unwrap_or(0);
+            let tokens = u64_field(req, "tokens").unwrap_or(0);
+            let limit = u64_field(req, "limit").unwrap_or(0);
+            let cached_key = str_field(req, "key").to_string();
+            let req_op = str_field(req, "reqOp");
+            let cred = bool_field(req, "cred");
+            let late = bool_field(req, "late");
+            let reply = str_field(req, "reply");
+            let input = u64_field(req, "input").unwrap_or(0);
+            let output = u64_field(req, "output").unwrap_or(0);
+
+            let client = JevClient {
+                settings: JevSettings {
+                    endpoint: "https://example.invalid/".to_string(),
+                    model: "jev-latest".to_string(),
+                    command: "[\"cred\"]".to_string(),
+                    timeout: 1000,
+                },
+                budget: jev_policy::Budget {
+                    remaining,
+                    evaluations,
+                    tokens,
+                    limit,
+                },
+                key: cached_key,
+            };
+            let request_json = if req_op == "invalid" {
+                "{\"state\":{}}"
+            } else {
+                "{\"state\":{},\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"x\"}}}"
+            };
+
+            let mut clock = 0u64;
+            let mut runs = 0u64;
+            let mut sent = 0u64;
+            let mut step = jev_client::start_evaluation(client, request_json);
+            let (next_client, result) = loop {
+                step = match step {
+                    EvalStep::NeedStartNow(w) => {
+                        clock += if late { 1000 } else { 1 };
+                        w.resume(clock)
+                    }
+                    EvalStep::NeedCredential { walk, key, .. } => {
+                        let resolved = if !key.is_empty() {
+                            jev_http::check_credential(&key)
+                        } else {
+                            runs += 1;
+                            if cred {
+                                jev_http::check_credential("SYNTHETIC_NOT_A_SECRET\n")
+                            } else {
+                                jev_http::cred_captured(Ok((1, 0, &[])))
+                            }
+                        };
+                        walk.resume(resolved)
+                    }
+                    EvalStep::NeedPostNow(w) => {
+                        clock += if late { 1000 } else { 1 };
+                        w.resume(clock)
+                    }
+                    EvalStep::NeedPost { walk, .. } => {
+                        sent += 1;
+                        let text = if reply == "ok" {
+                            format!(
+                                "{{\"model\":\"jev\",\"answers\":{{\"q\":{{\"type\":\"noul\",\"noul\":0.5}}}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{}}}}}",
+                                input, output
+                            )
+                        } else {
+                            "{\"model\":\"jev\"}".to_string()
+                        };
+                        let raw = if reply == "http" {
+                            jev_http::pooled_status(500, Vec::new())
+                        } else {
+                            jev_http::pooled_status(200, text.into_bytes())
+                        };
+                        walk.resume(raw)
+                    }
+                    EvalStep::Done(c, r) => break (c, r),
+                };
+            };
+            format!(
+                "{{\"remaining\":{},\"evaluations\":{},\"tokens\":{},\"limit\":{},\"key\":{},\"runs\":{},\"sent\":{},\"accepted\":{}}}",
+                next_client.budget.remaining,
+                next_client.budget.evaluations,
+                next_client.budget.tokens,
+                next_client.budget.limit,
+                quote(&next_client.key),
+                runs,
+                sent,
+                if result.is_ok() { 1 } else { 0 }
+            )
+        }
+        "jev.validationFirst" => {
+            let text = str_field(req, "text");
+            let client = JevClient {
+                settings: JevSettings {
+                    endpoint: "https://example.invalid/".to_string(),
+                    model: "jev-latest".to_string(),
+                    command: "[\"cred\"]".to_string(),
+                    timeout: 1000,
+                },
+                budget: jev_policy::budget(1, 10),
+                key: String::new(),
+            };
+            match jev_client::start_evaluation(client, text) {
+                EvalStep::Done(_, res) => {
+                    format!("{{\"done\":true,\"ok\":{}}}", boolean(res.is_ok()))
+                }
+                _ => "{\"done\":false,\"ok\":false}".to_string(),
+            }
+        }
+        "jev.reserve" => {
+            let b = jev_policy::Budget {
+                remaining: u64_field(req, "remaining").unwrap_or(0),
+                evaluations: u64_field(req, "evaluations").unwrap_or(0),
+                tokens: u64_field(req, "tokens").unwrap_or(0),
+                limit: u64_field(req, "limit").unwrap_or(0),
+            };
+            match jev_policy::reserve(b) {
+                Some(n) => format!(
+                    "{{\"ok\":true,\"remaining\":{},\"evaluations\":{},\"tokens\":{},\"limit\":{}}}",
+                    n.remaining, n.evaluations, n.tokens, n.limit
+                ),
+                None => "{\"ok\":false}".to_string(),
+            }
+        }
+        "jev.account" => {
+            let b = jev_policy::Budget {
+                remaining: u64_field(req, "remaining").unwrap_or(0),
+                evaluations: u64_field(req, "evaluations").unwrap_or(0),
+                tokens: u64_field(req, "tokens").unwrap_or(0),
+                limit: u64_field(req, "limit").unwrap_or(0),
+            };
+            let reported = u64_field(req, "reported").unwrap_or(0);
+            let n = jev_policy::account(b, reported);
+            format!(
+                "{{\"remaining\":{},\"evaluations\":{},\"tokens\":{},\"limit\":{}}}",
+                n.remaining, n.evaluations, n.tokens, n.limit
+            )
+        }
+        "jev.settle" => {
+            let parse_state = |s: &str| match s {
+                "running" => jev_policy::State::Running,
+                "completed" => jev_policy::State::Completed,
+                "attention" => jev_policy::State::Attention,
+                "failed" => jev_policy::State::Failed,
+                "cancelled" => jev_policy::State::Cancelled,
+                _ => jev_policy::State::TimedOut,
+            };
+            let show_state = |s: jev_policy::State| match s {
+                jev_policy::State::Running => "running",
+                jev_policy::State::Completed => "completed",
+                jev_policy::State::Attention => "attention",
+                jev_policy::State::Failed => "failed",
+                jev_policy::State::Cancelled => "cancelled",
+                jev_policy::State::TimedOut => "timedOut",
+            };
+            let s = parse_state(str_field(req, "state"));
+            let r = parse_state(str_field(req, "result"));
+            format!("{{\"next\":{}}}", quote(show_state(jev_policy::settle(s, r))))
+        }
+        "jev.after" => {
+            let r = match str_field(req, "receipt") {
+                "executed" => jev_policy::Receipt::Executed,
+                "stale" => jev_policy::Receipt::Stale,
+                "blocked" => jev_policy::Receipt::Blocked,
+                _ => jev_policy::Receipt::Unknown,
+            };
+            let next = match jev_policy::after(r) {
+                jev_policy::Next::Verify => "verify",
+                jev_policy::Next::Inspect => "inspect",
+                jev_policy::Next::Reobserve => "reobserve",
+                jev_policy::Next::Escalate => "escalate",
+            };
+            format!("{{\"next\":{}}}", quote(next))
+        }
+        "jev.httpRequest" => {
+            let url = str_field(req, "url");
+            let key = str_field(req, "key");
+            let body = str_field(req, "body");
+            let timeout = u64_field(req, "timeout").unwrap_or(0);
+            match jev_http::request(url, key, body, timeout) {
+                Ok(_) => "{\"ok\":true}".to_string(),
+                Err(e) => format!(
+                    "{{\"ok\":false,\"code\":{},\"message\":{}}}",
+                    e.code,
+                    quote(&e.message)
+                ),
+            }
+        }
+        "jev.credCheck" => {
+            let raw = str_field(req, "raw");
+            match jev_http::check_credential(raw) {
+                Ok(_) => "{\"ok\":true}".to_string(),
+                Err(e) => format!(
+                    "{{\"ok\":false,\"code\":{},\"message\":{}}}",
+                    e.code,
+                    quote(&e.message)
+                ),
+            }
+        }
+        "jev.httpCaptured" => {
+            let code = u64_field(req, "code").unwrap_or(0) as i32;
+            let flags = u64_field(req, "flags").unwrap_or(0) as u32;
+            let stdout = str_field(req, "stdout").as_bytes().to_vec();
+            let ok = jev_http::captured(Ok((code, flags, stdout))).is_ok();
+            format!("{{\"ok\":{}}}", boolean(ok))
+        }
         _ => format!("{{\"ok\":false,\"message\":{}}}", quote("unknown op")),
     }
 }
 
 pub fn dispatch(line: &str) -> String {
-    match codec::read(line) {
+    match codec::read_bytes_with_limit(line.as_bytes(), 16_777_216) {
         Ok(req) => handle(&req),
         Err(e) => format!(
             "{{\"ok\":false,\"code\":{},\"message\":{}}}",

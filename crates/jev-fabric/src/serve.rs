@@ -15,6 +15,7 @@ use jev_core::result::{fail, CoreResult, ErrInfo};
 use jev_core::serve::{self as core, Defaults, Feeder, FeederEffect, FeederItem, Hub, Op};
 use jev_core::time as time_core;
 
+use crate::jev::{self, JevSession};
 use crate::jobs;
 use crate::monitor;
 use crate::proc;
@@ -71,6 +72,7 @@ struct Settings {
 struct Session {
     settings: Settings,
     started: Instant,
+    jev: JevSession,
     state: Mutex<SessionState>,
     done_cv: Condvar,
     stdout_lock: Mutex<bool>, // true once stdout broke
@@ -78,13 +80,14 @@ struct Session {
 }
 
 impl Session {
-    fn new(settings: Settings) -> Arc<Self> {
+    fn new(settings: Settings, client: jev_core::jev_client::Client) -> Arc<Self> {
         let mut reaper = settings.self_argv.clone();
         reaper.push("--RTS".to_string());
         reaper.push("__session-reaper".to_string());
         Arc::new(Self {
             settings,
             started: Instant::now(),
+            jev: JevSession::new(client),
             state: Mutex::new(SessionState {
                 hub: Hub::new(),
                 children: HashMap::new(),
@@ -612,12 +615,33 @@ impl Session {
                     spool::read(&job, &stream, offset, max, wait_ms, base64)
                 });
             }
-            Op::Jev { .. }
-            | Op::Decide { .. }
+            Op::Jev {
+                request,
+                timeout,
+                provider,
+                credential,
+            } => {
+                let sess = Arc::clone(self);
+                self.spawn_task(id, move || {
+                    if sess.remaining() <= core::GRACE {
+                        return core::expired();
+                    }
+                    let cap = timeout.unwrap_or(core::MAX_TIMEOUT);
+                    let checked = core::validated(&request)?;
+                    sess.jev.evaluate_encoded(
+                        sess.scope_remaining(),
+                        &checked,
+                        cap,
+                        &provider,
+                        &credential,
+                    )
+                });
+            }
+            Op::Decide { .. }
             | Op::ValidateDecision { .. }
             | Op::DecisionProviders
             | Op::ResolveDecision { .. } => {
-                self.refuse(id, 2, "jev and decision operations are being ported in the next milestone");
+                self.refuse(id, 2, "decision operations are being ported in the next milestone");
             }
             other => {
                 let sess = Arc::clone(self);
@@ -803,34 +827,15 @@ fn fatal(e: &ErrInfo) -> i32 {
     e.code
 }
 
-fn check_provider_env() -> CoreResult<()> {
-    if let Ok(raw) = std::env::var("JEV_PROVIDER") {
-        if !raw.is_empty()
-            && !matches!(
-                raw.as_str(),
-                "typesafe" | "openrouter" | "vercel" | "subq"
-            )
-        {
-            return fail(
-                1,
-                "JEV_PROVIDER must be typesafe, openrouter, vercel, or subq",
-            );
-        }
-    }
-    Ok(())
-}
-
 pub fn serve(timeout: u64, args: &[String]) -> i32 {
     let (calls, tokens) = match core::budget(args) {
         Ok(b) => b,
         Err(e) => return fatal(&e),
     };
-    if let Err(e) = check_provider_env() {
-        return fatal(&e);
-    }
-    if let Err(e) = time::jev() {
-        return fatal(&e);
-    }
+    let client = match jev::connect(calls as u64, tokens as u64) {
+        Ok(c) => c,
+        Err(e) => return fatal(&e),
+    };
     let work = match time::work() {
         Ok(v) => v,
         Err(e) => return fatal(&e),
@@ -853,12 +858,15 @@ pub fn serve(timeout: u64, args: &[String]) -> i32 {
 
     proc::install_signal_scope();
     let platform = crate::cli::platform();
-    let session = Session::new(Settings {
-        timeout,
-        self_argv: vec![self_path],
-        defaults: Defaults { work, wait, watch },
-        platform: platform.clone(),
-    });
+    let session = Session::new(
+        Settings {
+            timeout,
+            self_argv: vec![self_path],
+            defaults: Defaults { work, wait, watch },
+            platform: platform.clone(),
+        },
+        client,
+    );
     session.println(&core::banner(
         cli_core::VERSION,
         &platform,

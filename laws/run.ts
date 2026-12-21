@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url'
 import type {Entry, Row} from './kit.ts'
 import {run} from './kit.ts'
 
-const RUST_PORTED = new Set(['time.ts', 'store.ts', 'codec.ts', 'spool.ts', 'monitor.ts', 'jobs.ts', 'serve.ts'])
+const RUST_PORTED = new Set(['time.ts', 'store.ts', 'codec.ts', 'spool.ts', 'monitor.ts', 'jobs.ts', 'serve.ts', 'jev.ts'])
 
 export async function allRows(): Promise<Row[]> {
   const dir = fileURLToPath(new URL('.', import.meta.url))

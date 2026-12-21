@@ -9,7 +9,9 @@ extern crate alloc;
 
 pub mod cli;
 pub mod codec;
+pub mod jev_client;
 pub mod jev_core;
+pub mod jev_http;
 pub mod jobs;
 pub mod monitor;
 pub mod print;

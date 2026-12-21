@@ -1,13 +1,10 @@
-use std::fs;
 use std::io::{self, Write};
 
 use jev_core::cli::{self, DefaultLimit, Launch, Plan};
-use jev_core::codec;
 use jev_core::report;
 use jev_core::result::{died, CoreResult, ErrInfo};
 #[cfg(unix)]
 use jev_core::text::trim_end;
-use jev_core::wire;
 
 #[cfg(feature = "http")]
 use crate::http::HttpClient;
@@ -99,27 +96,6 @@ fn update() -> i32 {
     }
 }
 
-fn validate_file(path: &str) -> i32 {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return die(&ErrInfo::new(1, "failed to read request file")),
-    };
-    let doc = match codec::read_bytes(&bytes) {
-        Ok(d) => d,
-        Err(e) => return die(&e),
-    };
-    if let Err(e) = wire::validate_request(&doc) {
-        return die(&e);
-    }
-    match codec::encode(&doc) {
-        Ok(text) => {
-            print_out(&format!("{}\n", text));
-            0
-        }
-        Err(e) => die(&e),
-    }
-}
-
 fn run_lines(res: impl FnOnce(&mut dyn FnMut(&str)) -> CoreResult<()>) -> i32 {
     let mut out = |line: &str| {
         let _ = io::stdout().write_all(line.as_bytes());
@@ -151,7 +127,22 @@ fn dispatch(args: &[String]) -> i32 {
         return update();
     }
     if verb == "validate" && n == 2 {
-        return validate_file(&args[1]);
+        return match crate::jev::validate_file(&args[1]) {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
+    }
+    if verb == "jev" && (n == 3 || n == 4) {
+        return match crate::jev::jev_file(&args[1], &args[2], args.get(3).map(String::as_str)) {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
     }
     if verb == "watch" {
         return run_lines(|out| monitor::command(args, out, None));

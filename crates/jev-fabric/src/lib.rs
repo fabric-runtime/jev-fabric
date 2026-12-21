@@ -1,6 +1,7 @@
 pub mod cli;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod jev;
 pub mod jobs;
 pub mod monitor;
 pub mod proc;

@@ -16,6 +16,7 @@ import * as HttpCore from '../src/jev/http-core.ts'
 import * as Policy from '../src/jev/jev-core.ts'
 import type {Entry} from './kit.ts'
 import {rand} from './kit.ts'
+import {RUST_LAWS, rustCall} from './rust-oracle.ts'
 
 // ---- The client over a run of evaluations ---------------------------------------
 //
@@ -93,6 +94,26 @@ type Req = {op: 'invalid' | 'send'; cred: boolean; late: boolean; reply: 'ok' | 
 type Seen = {runs: number; sent: number; accepted: number}
 
 function walk(c: Policy.Client, q: Req, seen: Seen): Policy.Client {
+  if (RUST_LAWS) {
+    const res = rustCall<{remaining: number; evaluations: number; tokens: number; limit: number; key: string; runs: number; sent: number; accepted: number}>({
+      op: 'jev.walk',
+      remaining: c.budget.remaining,
+      evaluations: c.budget.evaluations,
+      tokens: c.budget.tokens,
+      limit: c.budget.limit,
+      key: c.key,
+      reqOp: q.op,
+      cred: q.cred,
+      late: q.late,
+      reply: q.reply,
+      input: q.input,
+      output: q.output,
+    })
+    seen.runs += res.runs
+    seen.sent += res.sent
+    seen.accepted += res.accepted
+    return Policy.client(settings, {remaining: res.remaining, evaluations: res.evaluations, tokens: res.tokens, limit: res.limit}, res.key)
+  }
   const w = Policy.evaluation(c, q.op === 'invalid' ? '{"state":{}}' : noulRequest)
   let clock = 0
   let step = w.next()
@@ -196,7 +217,18 @@ const reserveHeld = () => {
       for (let tokens = 0; tokens < 6; tokens++)
         for (let limit = 0; limit < 6; limit++) {
           const want = reserve.run({remaining, evaluations, tokens, limit}) as {ok: boolean; remaining: number; evaluations: number}
-          const got = Core.reserve({remaining, evaluations, tokens, limit})
+          const got = RUST_LAWS
+            ? (() => {
+                const r = rustCall<{ok: boolean; remaining?: number; evaluations?: number; tokens?: number; limit?: number}>({
+                  op: 'jev.reserve',
+                  remaining,
+                  evaluations,
+                  tokens,
+                  limit,
+                })
+                return r.ok ? {remaining: r.remaining!, evaluations: r.evaluations!, tokens: r.tokens!, limit: r.limit!} : null
+              })()
+            : Core.reserve({remaining, evaluations, tokens, limit})
           const same = want.ok ? got !== null && got.remaining === want.remaining && got.evaluations === want.evaluations && got.tokens === tokens && got.limit === limit : got === null
           if (!same) return {checked: n, failure: `reserve(${remaining}, ${evaluations}, ${tokens}, ${limit}): ${JSON.stringify(got)} vs ${JSON.stringify(want)}`}
           n++
@@ -215,7 +247,9 @@ const accountHeld = () => {
   for (let t = 0; t < 2000; t++) {
     const b: Core.Budget = {remaining: r(10), evaluations: r(10), tokens: r(1000), limit: r(1000)}
     const reported = r(1000)
-    const got = Core.account(b, reported)
+    const got = RUST_LAWS
+      ? rustCall<Core.Budget>({op: 'jev.account', ...b, reported})
+      : Core.account(b, reported)
     const want = account.run({remaining: b.remaining, tokens: b.tokens, reported}) as {remaining: number; tokens: number}
     if (got.remaining !== want.remaining || got.tokens !== want.tokens || got.evaluations !== b.evaluations || got.limit !== b.limit) return {checked: t, failure: `account(${JSON.stringify(b)}, ${reported})`}
   }
@@ -240,7 +274,9 @@ const settleHeld = () => {
   for (const state of STATES)
     for (const result of STATES) {
       const want = (settle.run({state, result}) as {next: string}).next
-      const got = Core.settle(state, result)
+      const got = RUST_LAWS
+        ? rustCall<{next: string}>({op: 'jev.settle', state, result}).next
+        : Core.settle(state, result)
       if (got !== want) return {checked: n, failure: `settle(${state}, ${result}): ${got} vs ${want}`}
       n++
     }
@@ -266,7 +302,9 @@ const afterHeld = () => {
   let n = 0
   for (const receipt of RECEIPTS) {
     const want = after.run({receipt}) as Record<string, boolean>
-    const got = Core.after(receipt)
+    const got = RUST_LAWS
+      ? rustCall<{next: string}>({op: 'jev.after', receipt}).next
+      : Core.after(receipt)
     const name = Object.entries(want).find(([, v]) => v)?.[0]
     if (got !== name || Object.values(want).filter(Boolean).length !== 1) return {checked: n, failure: `after(${receipt}): ${got} vs ${JSON.stringify(want)}`}
     n++
@@ -316,7 +354,12 @@ const sendHeld = () => {
       bodyLen: body.length,
       timeout,
     }) as {sent: boolean}).sent
-    const got = HttpCore.request(url, key, body, timeout)
+    const got = RUST_LAWS
+      ? (() => {
+          const r = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'jev.httpRequest', url, key, body, timeout})
+          return r.ok ? {ok: true as const} : {ok: false as const, error: {code: r.code!, message: r.message!}}
+        })()
+      : HttpCore.request(url, key, body, timeout)
     if (got.ok !== want) return {checked: t, failure: `request(${url.slice(0, 20)}, key ${key.length}, body ${body.length}, ${timeout})`}
     if (!got.ok && (got.error.message !== 'Invalid HTTPS request configuration' || got.error.message.includes(key || '\u0001'))) return {checked: t, failure: 'a rejected request names more than the fixed error'}
   }
@@ -329,7 +372,12 @@ const credentialHeld = () => {
   const samples = [' ', 'a b', 'x\ny', '', '\u0000', 'é', 'k'.repeat(16385)]
   for (let t = 0; t < 500; t++) {
     const raw = `${samples[r(samples.length)]}${KEY.slice(0, r(KEY.length))}`
-    const got = CredentialCore.check(raw)
+    const got = RUST_LAWS
+      ? (() => {
+          const r = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'jev.credCheck', raw})
+          return r.ok ? {ok: true as const} : {ok: false as const, error: {code: r.code!, message: r.message!}}
+        })()
+      : CredentialCore.check(raw)
     const trimmed = raw.trim()
     const ok = trimmed.length > 0 && trimmed.length <= 16384 && HttpCore.visible(trimmed)
     if (got.ok !== ok) return {checked: t, failure: `check(${JSON.stringify(raw.slice(0, 20))})`}
@@ -344,8 +392,10 @@ const transportHeld = () => {
   for (let t = 0; t < 500; t++) {
     const code = r(3)
     const flags = r(2) === 0 ? 0 : 1 << r(4)
-    const got: Result<Uint8Array> = HttpCore.captured({ok: true, value: {code, flags, stdout: new TextEncoder().encode('{}\n200')}})
-    if (got.ok !== (code === 0 && flags === 0)) return {checked: t, failure: `captured(${code}, ${flags})`}
+    const gotOk = RUST_LAWS
+      ? rustCall<{ok: boolean}>({op: 'jev.httpCaptured', code, flags, stdout: '{}\n200'}).ok
+      : HttpCore.captured({ok: true, value: {code, flags, stdout: new TextEncoder().encode('{}\n200')}}).ok
+    if (gotOk !== (code === 0 && flags === 0)) return {checked: t, failure: `captured(${code}, ${flags})`}
   }
   return {checked: 500}
 }
@@ -355,10 +405,16 @@ const validationFirstHeld = () => {
   const bad = ['', '{', '{"state":{}}', JSON.stringify({state: {}, questions: {}}), '[]', 'x'.repeat(10)]
   let n = 0
   for (const text of bad) {
-    const w = Policy.evaluation(Policy.client(settings, Core.budget(1, 10), ''), text)
-    const first = w.next()
-    if (!first.done) return {checked: n, failure: `an invalid request (${text}) reached ${first.value.k}`}
-    if (first.value[1].ok) return {checked: n, failure: 'accepted'}
+    if (RUST_LAWS) {
+      const r = rustCall<{done: boolean; ok: boolean}>({op: 'jev.validationFirst', text})
+      if (!r.done) return {checked: n, failure: `an invalid request (${text}) reached an effect`}
+      if (r.ok) return {checked: n, failure: 'accepted'}
+    } else {
+      const w = Policy.evaluation(Policy.client(settings, Core.budget(1, 10), ''), text)
+      const first = w.next()
+      if (!first.done) return {checked: n, failure: `an invalid request (${text}) reached ${first.value.k}`}
+      if (first.value[1].ok) return {checked: n, failure: 'accepted'}
+    }
     n++
   }
   return {checked: n}
