@@ -1,12 +1,20 @@
-// Deadlines (src/time/core.ts, native/tests/time-proofs.bend): a refused
-// timeout never becomes a limit, an unset setting is the default, a budget's
-// elapsed time is subtracted and never renewed, and a local cap applies
-// before narrowing. Each held to the real functions.
+// Deadlines (crates/jev-core/src/time.rs): a refused timeout never becomes a
+// limit, an unset setting is the default, a budget's elapsed time is
+// subtracted and never renewed, and a local cap applies before narrowing.
+// Each held to the real Rust functions.
 
 import {bool, fun, min, nat, rule, when} from 'gdp-wired'
-import * as T from '../src/time/core.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {rand} from './kit.ts'
+import {rustCall} from './rust-oracle.ts'
+
+const JOB_MAX = 86_400_000
+
+const readU32 = (s: string): number | null => {
+  if (!/^[0-9]+$/.test(s)) return null
+  const n = BigInt(s)
+  return n <= 0xffff_ffffn ? Number(n) : null
+}
 
 // TimeCore.parsed / checked: a value was given (`given`) and is `ms`; the
 // operation admits 1..max. The answer is a limit (`ok`, `limit`) or the refusal.
@@ -30,8 +38,8 @@ const draw = (r: (n: number) => number) => ({given: r(4) !== 0, ms: [0, 1, 2, 35
 const parsedHeld = () =>
   parsed.compare(
     ({given, ms}, {max}) => {
-      const r = T.parsed(given ? ms : null, max)
-      return {ok: r.ok, limit: r.ok ? r.value : 0}
+      const r = rustCall<{ok: boolean; value?: number}>({op: 'time.parsed', given, ms, max})
+      return {ok: r.ok, limit: r.ok ? r.value! : 0}
     },
     {params: {max: 3600000}, trials: 4000, draw},
   )
@@ -44,13 +52,13 @@ function parseHeld(): Agreement {
   let checked = 0
   for (let t = 0; t < 5000; t++) {
     const raw = Array.from({length: r(4)}, () => pieces[r(pieces.length)]).join('')
-    for (const max of [100, 300000, 3600000, T.jobMax]) {
+    for (const max of [100, 300000, 3600000, JOB_MAX]) {
       const trimmed = raw.replace(/^0+/, '')
-      const value = [...trimmed].length <= 8 ? T.readU32(trimmed) : null
+      const value = [...trimmed].length <= 8 ? readU32(trimmed) : null
       const want = parsed.run({given: value !== null, ms: value ?? 0}, {max})
-      const got = T.parse(raw, max)
+      const got = rustCall<{ok: boolean; value?: number; code?: number; message?: string}>({op: 'time.parse', raw, max})
       if (got.ok !== want.ok || (got.ok && got.value !== want.limit)) return {checked, failure: `parse(${JSON.stringify(raw)}, ${max})`}
-      if (!got.ok && got.error.code !== 2) return {checked, failure: `parse(${JSON.stringify(raw)}) refused with ${got.error.code}`}
+      if (!got.ok && got.code !== 2) return {checked, failure: `parse(${JSON.stringify(raw)}) refused with ${got.code}`}
       checked++
     }
   }
@@ -71,10 +79,9 @@ const omittedUsesDefault = (f: ReturnType<typeof configFun>) =>
 const configHeld = () =>
   configFun().compare(
     ({set, parsedOk, parsedMs, fallback}, {max}) => {
-      // The raw text: "" when unset; else a number that parses to parsedMs, or junk.
       const raw = !set ? '' : parsedOk && parsedMs >= 1 && parsedMs <= max ? String(parsedMs) : 'junk'
-      const r = T.config(raw, fallback, max)
-      return {ok: r.ok, limit: r.ok ? r.value : parsedMs}
+      const r = rustCall<{ok: boolean; value?: number}>({op: 'time.config', raw, fallback, max})
+      return {ok: r.ok, limit: r.ok ? r.value! : parsedMs}
     },
     {
       params: {max: 3600000},
@@ -110,11 +117,16 @@ const budgetLaws = (r: ReturnType<typeof budgetRule>) => ({
 const budgetHeld = () =>
   budget.compare(
     {
-      // The budget started at clock 1000; the clock is 1000 + elapsed.
-      init: ({duration}) => ({elapsed: 0, left: T.remaining({started: 1000, duration}, 1000)}),
+      init: ({duration}) => ({
+        elapsed: 0,
+        left: rustCall<{left: number}>({op: 'time.remaining', started: 1000, duration, now: 1000}).left,
+      }),
       step: ({duration}, st, {dt}) => {
         const now = 1000 + (st.elapsed as number) + dt
-        return {elapsed: now - 1000, left: T.remaining({started: 1000, duration}, now)}
+        return {
+          elapsed: now - 1000,
+          left: rustCall<{left: number}>({op: 'time.remaining', started: 1000, duration, now}).left,
+        }
       },
     },
     {trials: 400, depth: 12, bound: 50, params: (r) => ({duration: r(200)})},
@@ -131,10 +143,15 @@ const capLaws = (f: ReturnType<typeof capFun>) => [
   f.law('never above what is left', () => [], ({ms}, {left}) => ms.atMost(left)),
 ]
 const capHeld = () =>
-  capFun().compare(({left, local}) => ({ms: T.cap(left, local)}), {
-    trials: 4000,
-    draw: (r) => ({left: [0, 1, 99, 100, 101, 2 ** 32 - 1, 2 ** 32 + 1, r(10 ** 12)][r(8)]!, local: [0, 1, 100, 3600000, 2 ** 32 - 1][r(5)]!}),
-  })
+  capFun().compare(
+    ({left, local}) => ({
+      ms: rustCall<{ms: number}>({op: 'time.cap', left, local}).ms,
+    }),
+    {
+      trials: 4000,
+      draw: (r) => ({left: [0, 1, 99, 100, 101, 2 ** 32 - 1, 2 ** 32 + 1, r(10 ** 12)][r(8)]!, local: [0, 1, 100, 3600000, 2 ** 32 - 1][r(5)]!}),
+    },
+  )
 
 export const entries: Entry[] = [
   {

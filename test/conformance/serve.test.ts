@@ -13,7 +13,7 @@ const NOT_FOUND = 'native private job operation failed';
 const banner = (timeoutMs: number, maxEvaluations: number, maxTokens: number) => ({
   ready: {
     protocol: 2, version: vary.text(/^\d+\.\d+\.\d+-native$/), timeoutMs, maxEvaluations, maxTokens, store: 1,
-    platform: vary.text(/^(darwin|linux)-(arm64|x64)$/),
+    platform: vary.text(/^(darwin|linux|win32)-(arm64|x64)$/),
     features: vary.where('the 0.8.1 features, then additions', v => Array.isArray(v) && FEATURES.every((f, i) => v[i] === f)),
   },
 });

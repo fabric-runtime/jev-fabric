@@ -3,7 +3,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BEND_RUN, Fixture, expectOut, run, serve } from './harness.ts';
+import { Fixture, expectOut, run, serve } from './harness.ts';
 
 const fx = new Fixture('store');
 afterAll(() => fx.cleanup());
@@ -57,9 +57,6 @@ describe.concurrent('store', () => {
       ['start', '/bin/echo', 'x'], ['status', id], ['wait', id], ['stop', id], ['events', id],
       ['follow', '--timeout-ms', '100', id], ['watch', '--timeout-ms', '100', id, 'x'], ['list'],
       ['read', id, 'stdout'], ['write', id, '--', 'x'], ['close-input', id],
-      // `run` prepares its directory in the store before the program starts:
-      // 0.8.1 compiled a .bend source there, later builds run a .ts program.
-      ['run', '--timeout-ms', '1000', BEND_RUN ? 'missing.bend' : 'missing.ts'],
     ];
     const actual = [];
     for (const args of verbs) {

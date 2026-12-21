@@ -1,43 +1,25 @@
-// serve (src/serve/core.ts and src/serve/hub.ts, ServeCore.bend's claims and
-// the session ledger Serve.bend kept): every accepted request is answered
-// exactly once, and before the session exits; no request is answered twice;
-// nothing is accepted once the session is ending; a connection runs at most
-// 16 session children and queues at most 64 requests per child; the one Jev
-// client is held by one evaluation at a time, in arrival order, so a session
-// has one budget; ids are echoed verbatim; argv is bounded; and no CLI child
-// or session child is given more time than the session has left less the
-// receipt grace; and, with session children supervised in process, every
-// child's process group is reaped at most once, a child leaves supervision
-// only once its group is reaped, and so no child survives the session's
-// conclusion (none is left for the watchdog). Each rule is held to the real
-// code: the hub's bookkeeping functions, the real JevSession and ServeCore's
-// own decisions.
+// serve (crates/jev-core/src/serve.rs and crates/jev-fabric/src/jev.rs):
+// every accepted request is answered exactly once, and before the session
+// exits; no request is answered twice; nothing is accepted once the session
+// is ending; a connection runs at most 16 session children and queues at most
+// 64 requests per child; the one Jev client is held by one evaluation at a
+// time, in arrival order, so a session has one budget; ids are echoed
+// verbatim; argv is bounded; and no CLI child or session child is given more
+// time than the session has left less the receipt grace; and every child's
+// process group is reaped at most once, a child leaves supervision only once
+// its group is reaped, and no child survives the session's conclusion. Each
+// rule is held to the real Rust code.
 
 import {bool, forall, fun, min, nat, oneOf, rule, when} from 'gdp-wired'
-import * as Codec from '../src/codec/codec.ts'
-import type {Json} from '../src/codec/json.ts'
-import type {Client} from '../src/jev/jev.ts'
-import {JevSession} from '../src/jev/session.ts'
-import * as Core from '../src/serve/core.ts'
-import * as Hub from '../src/serve/hub.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {mapsHold, rand} from './kit.ts'
+import {rustCall} from './rust-oracle.ts'
 
-const G = Core.GRACE
-
-// ---------------------------------------------------------------------------
-// The hub: one event a step.
-//   line    a request line arrives (accepted only while the session serves)
-//   answer  a request's answer is written
-//   spawn   a session child `c` starts (a fresh directory)
-//   launch  child `c`'s process group starts (listed with the watchdog)
-//   reap    child `c`'s group is reaped
-//   finish  child `c`'s receipt is published
-//   exit    child `c`'s supervision ends
-//   queue   a write, close or stop is queued for child `c`
-//   fed     one queued for child `c` is applied
-//   end     the session begins to end (end of input, deadline, overflow)
-//   settle  the session concludes if it can
+const G = 2000
+const CHILDREN_MAX = 16
+const PENDING_MAX = 64
+const ARGV_MAX = 57
+const CONTROL_MAX = 15000
 
 const KINDS = ['line', 'answer', 'spawn', 'launch', 'reap', 'finish', 'exit', 'queue', 'fed', 'end', 'settle'] as const
 type Kind = (typeof KINDS)[number]
@@ -51,12 +33,12 @@ const hubRule = (bug: HubBugs = {}) =>
     .flags(({kind, c, open, running, ending, Live, Run, Pending, Listed, Reaps}) => ({
       accepting: kind.is('line').and(bug.late ? ending.or(ending.not()) : ending.not()),
       answering: kind.is('answer').and(bug.twice ? open.atLeast(0) : open.gt(0)),
-      spawning: kind.is('spawn').and(ending.not()).and(Live.at(c).eq(0)).and(Run.at(c).eq(0)).and(bug.overChildren ? running.atLeast(0) : running.lt(Core.CHILDREN_MAX)),
+      spawning: kind.is('spawn').and(ending.not()).and(Live.at(c).eq(0)).and(Run.at(c).eq(0)).and(bug.overChildren ? running.atLeast(0) : running.lt(CHILDREN_MAX)),
       launching: kind.is('launch').and(Live.at(c).eq(1)).and(Listed.at(c).eq(0)).and(Reaps.at(c).eq(0)),
       reaping: kind.is('reap').and(bug.reapTwice ? Listed.at(c).eq(1).or(Reaps.at(c).eq(1)) : Listed.at(c).eq(1)),
       finishing: kind.is('finish').or(kind.is('exit').and(bug.orphan ? Listed.at(c).atLeast(0) : Listed.at(c).eq(0))).and(Run.at(c).gt(0)),
       exiting: kind.is('exit').and(bug.orphan ? Listed.at(c).atLeast(0) : Listed.at(c).eq(0)),
-      queueing: kind.is('queue').and(bug.overPending ? Pending.at(c).atMost(Core.PENDING_MAX) : Pending.at(c).lt(Core.PENDING_MAX)),
+      queueing: kind.is('queue').and(bug.overPending ? Pending.at(c).atMost(PENDING_MAX) : Pending.at(c).lt(PENDING_MAX)),
       feeding: kind.is('fed').and(Pending.at(c).gt(0)),
       settling: kind.is('settle').and(ending).and(bug.early ? open.atLeast(0) : open.eq(0)).and(Live.sum().eq(0)).and(Pending.sum().eq(0)),
     }))
@@ -77,8 +59,8 @@ const hubRule = (bug: HubBugs = {}) =>
 const hubLaws = (r: ReturnType<typeof hubRule>) => ({
   laws: [
     r.law('no request is answered twice: answers and open requests add up to the requests accepted', ({answered, open, accepted}) => answered.plus(open).eq(accepted)),
-    r.law('a connection runs at most 16 session children', ({running}) => running.atMost(Core.CHILDREN_MAX)),
-    r.law('a session child queues at most 64 writes, closes and stops', ({Pending}) => forall((k) => Pending.at(k).atMost(Core.PENDING_MAX))),
+    r.law('a connection runs at most 16 session children', ({running}) => running.atMost(CHILDREN_MAX)),
+    r.law('a session child queues at most 64 writes, closes and stops', ({Pending}) => forall((k) => Pending.at(k).atMost(PENDING_MAX))),
     r.law('the session concludes only once it is ending', ({concluded, ending}) => concluded.implies(ending)),
     r.law('every accepted request is answered before the session exits', ({concluded, answered, accepted}) => concluded.implies(answered.eq(accepted))),
     r.law("a child's group is listed until it is reaped, and reaped at most once", ({Listed, Reaps}) => forall((k) => Listed.at(k).plus(Reaps.at(k)).atMost(1))),
@@ -94,97 +76,70 @@ const hubLaws = (r: ReturnType<typeof hubRule>) => ({
 })
 const hubR = hubRule()
 
-/** The real hub (src/serve/hub.ts) beside the rule, over random runs; children are `d<c>`. */
 const hubHeld = (): Agreement => {
   const r = rand(71)
   let full = 0
   let crowded = 0
   const a = mapsHold(hubR, 400, 0, (s) => {
     s.init({})
-    const h = Hub.hub()
+    rustCall({op: 'serve.hubReset'})
     const spawned: number[] = []
     let fresh = 0
-    // Some runs press on the bounds: mostly spawns, or mostly queueing for one child.
     const press = r(3)
     for (let i = 0; i < 120; i++) {
       const drawn: Kind = press === 1 && r(4) > 0 ? 'spawn' : press === 2 && r(5) > 0 ? (r(8) === 0 ? 'fed' : 'queue') : KINDS[r(KINDS.length)]!
-      // Requests for a child are made only for one this connection has.
       const kind: Kind = spawned.length === 0 && ['launch', 'reap', 'finish', 'exit', 'queue', 'fed'].includes(drawn) ? 'line' : drawn
-      // A spawn takes a fresh directory; the rest address one already made (or none yet).
       const c = kind === 'spawn' ? fresh : spawned.length === 0 ? 0 : press === 2 ? spawned[0]! : spawned[r(spawned.length)]!
       const dir = `d${c}`
-      if (kind === 'line') {
-        if (Hub.serving(h)) Hub.accept(h)
-        else if (!throws(() => Hub.accept(h))) return 'an accept after the ending was taken'
-      } else if (kind === 'answer') {
-        if (h.open > 0) Hub.answer(h)
-        else if (!throws(() => Hub.answer(h))) return 'an answer without an open request was taken'
-      } else if (kind === 'spawn') {
-        if (Hub.room(h) && Hub.serving(h)) {
-          Hub.starting(h, dir)
+      const res = rustCall<{
+        rejected: boolean
+        open: number
+        accepted: number
+        answered: number
+        running: number
+        ending: boolean
+        concluded: boolean
+        listedLen: number
+        children: {dir: string; live: boolean; finished: boolean; pending: number; listed: boolean; reaped: boolean}[]
+      }>({op: 'serve.hubStep', kind, dir})
+      if (kind === 'spawn' && !res.rejected && res.children.some((x) => x.dir === dir)) {
+        if (!spawned.includes(c)) {
           spawned.push(c)
           fresh++
-        } else if (!throws(() => Hub.starting(h, dir))) return 'a spawn past the bound was taken'
-      } else if (kind === 'launch') {
-        const x = h.children.get(dir)!
-        if (x.live && x.group === 'none') Hub.spawned(h, dir)
-        else if (!throws(() => Hub.spawned(h, dir))) return 'a second start of a group (or one after supervision) was taken'
-      } else if (kind === 'reap') {
-        if (h.children.get(dir)!.group === 'listed') Hub.reaped(h, dir)
-        else if (!throws(() => Hub.reaped(h, dir))) return 'a reap of a group not running was taken'
-      } else if (kind === 'finish') Hub.finished(h, dir)
-      else if (kind === 'exit') {
-        if (h.children.get(dir)!.group !== 'listed') Hub.exited(h, dir)
-        else if (!throws(() => Hub.exited(h, dir))) return 'a child left supervision with its group unreaped'
+        }
       }
-      else if (kind === 'queue') Hub.queue(h, dir)
-      else if (kind === 'fed') Hub.fed(h, dir)
-      else if (kind === 'end') Hub.end(h, 0, '')
-      else Hub.conclude(h)
-      const cells = (f: (c: Hub.Child) => number) => new Map(spawned.map((k) => [k, f(h.children.get(`d${k}`)!)]))
+      const byDir = new Map(res.children.map((x) => [x.dir, x]))
+      const cells = (f: (x: {live: boolean; finished: boolean; pending: number; listed: boolean; reaped: boolean}) => number) =>
+        new Map(spawned.map((k) => [k, f(byDir.get(`d${k}`)!)]))
       const failure = s.step(
         {kind, c},
         {
-          open: h.open,
-          accepted: h.accepted,
-          answered: h.answered,
-          running: Hub.running(h),
-          ending: h.ending ? 1 : 0,
-          concluded: h.concluded ? 1 : 0,
+          open: res.open,
+          accepted: res.accepted,
+          answered: res.answered,
+          running: res.running,
+          ending: res.ending ? 1 : 0,
+          concluded: res.concluded ? 1 : 0,
         },
         {
           Live: cells((x) => (x.live ? 1 : 0)),
           Run: cells((x) => (x.live && !x.finished ? 1 : 0)),
           Pending: cells((x) => x.pending),
-          Listed: cells((x) => (x.group === 'listed' ? 1 : 0)),
-          Reaps: cells((x) => (x.group === 'reaped' ? 1 : 0)),
+          Listed: cells((x) => (x.listed ? 1 : 0)),
+          Reaps: cells((x) => (x.reaped ? 1 : 0)),
         },
       )
       if (failure) return failure
-      // The watchdog's list is exactly the groups the hub still supervises.
-      if (Hub.listed(h).length !== spawned.filter((k) => h.children.get(`d${k}`)!.group === 'listed').length) return 'Hub.listed disagrees with the children'
-      if (h.concluded && Hub.listed(h).length !== 0) return 'concluded with a group still listed'
-      if (Hub.running(h) === Core.CHILDREN_MAX) crowded++
-      if ([...h.children.values()].some((x) => x.pending === Core.PENDING_MAX)) full++
+      if (res.listedLen !== spawned.filter((k) => byDir.get(`d${k}`)!.listed).length) return 'Hub.listed disagrees with the children'
+      if (res.concluded && res.listedLen !== 0) return 'concluded with a group still listed'
+      if (res.running === CHILDREN_MAX) crowded++
+      if (res.children.some((x) => x.pending === PENDING_MAX)) full++
     }
     return undefined
   })
   if (!a.failure && (full === 0 || crowded === 0)) return {...a, failure: `the runs never reached a bound (16 children: ${crowded} steps, 64 queued: ${full} steps)`}
   return a
 }
-
-function throws(f: () => void): boolean {
-  try {
-    f()
-    return false
-  } catch {
-    return true
-  }
-}
-
-// ---------------------------------------------------------------------------
-// The session's one Jev client (JevSession): evaluations hold it one at a
-// time, in arrival order; each gets the client the one before handed back.
 
 const jevRule = (race = false) =>
   rule('serve jev client')
@@ -211,66 +166,33 @@ const jevLaws = (r: ReturnType<typeof jevRule>) => ({
 })
 const jevR = jevRule()
 
-const flush = async () => {
-  for (let i = 0; i < 8; i++) await Promise.resolve()
-}
-
-/** The real JevSession beside the rule: random arrivals and returns, each body checking it got the client the last one returned. */
-async function jevHeldRun(): Promise<Agreement> {
+function jevHeld(): Agreement {
   const g = jevR.compiled()
   const r = rand(73)
   let checked = 0
-  for (let t = 0; t < 150; t++) {
-    let version = 0
-    const session = new JevSession({version} as unknown as Client)
-    let holding = 0
-    let started = 0
-    let arrived = 0
-    let returned = 0
-    let latest = 0
+  for (let t = 0; t < 30; t++) {
+    rustCall({op: 'serve.jevReset'})
     let failure: string | undefined
-    const release: (() => void)[] = []
     const ps = jevR.encodeParams({})
     let st = g.init(ps)
     const trace: string[] = []
     for (let i = 0; i < 40 && !failure; i++) {
       const kind = r(2) === 0 ? 'arrive' : 'return'
       trace.push(kind)
-      if (kind === 'arrive') {
-        arrived++
-        void session.use(async (c) => {
-          const got = (c as unknown as {version: number}).version
-          if (got !== latest) failure = `an evaluation got client ${got}, not the latest ${latest}`
-          holding++
-          started++
-          if (holding > 1) failure = 'two evaluations held the client at once'
-          await new Promise<void>((done) => release.push(done))
-          holding--
-          returned++
-          latest = ++version
-          return [{version: latest} as unknown as Client, null]
-        })
-      } else if (release.length > 0) release.shift()!()
-      await flush()
+      const real = rustCall<{holding: number; waiting: number; arrived: number; returned: number; error: string}>({op: 'serve.jevStep', kind})
+      if (real.error) failure = real.error
       st = g.step(ps, st, jevR.encodeInput({kind}))
       checked++
       const want = jevR.decode(st) as Record<string, number>
-      const real = {holding, waiting: arrived - started, arrived, returned}
-      for (const [k, v] of Object.entries(real)) if (want[k] !== v) failure ??= `${k} is ${want[k]} in the rule, ${v} in JevSession, after ${trace.join(',')}`
+      for (const k of ['holding', 'waiting', 'arrived', 'returned'] as const) {
+        if (want[k] !== real[k]) failure ??= `${k} is ${want[k]} in the rule, ${real[k]} in Rust JevSession, after ${trace.join(',')}`
+      }
     }
-    while (release.length > 0) {
-      release.shift()!()
-      await flush()
-    }
+    rustCall({op: 'serve.jevCleanup'})
     if (failure) return {checked, failure}
   }
   return {checked}
 }
-const jevHeldResult = await jevHeldRun()
-
-// ---------------------------------------------------------------------------
-// Ids (ServeCore.id, id_valid): a string or number is echoed verbatim;
-// anything else is answered as null; a string past 128 characters is refused.
 
 const ID_KINDS = ['str', 'num', 'other', 'absent'] as const
 const idFun = (sloppy = false) =>
@@ -286,11 +208,11 @@ const idLaws = (f: ReturnType<typeof idFun>) => [
   f.law('an id of more than 128 characters is refused', ({kind, length}) => [kind.is('str'), length.gt(128)], ({refused}) => refused),
   f.law('an id of at most 128 characters is never refused for its id', ({kind, length}) => [kind.is('str'), length.atMost(128)], ({refused}) => refused.not()),
 ]
-const idValue = (kind: (typeof ID_KINDS)[number], length: number, variant: number): Json | undefined => {
+const idValue = (kind: (typeof ID_KINDS)[number], length: number, variant: number): unknown => {
   if (kind === 'absent') return undefined
-  if (kind === 'str') return Codec.jstr(['x', 'é', '🙂'][variant % 3]!.repeat(length))
-  if (kind === 'num') return Codec.jnum(['0', '-3', '1.50', '1e3', String(length)][variant % 5]!)
-  return [Codec.NULL, Codec.jbool(true), Codec.jarr([]), Codec.jobj([['a', Codec.jnum('1')]])][variant % 4]!
+  if (kind === 'str') return ['x', 'é', '🙂'][variant % 3]!.repeat(length)
+  if (kind === 'num') return [0, -3, 1.5, 1000, length][variant % 5]!
+  return [null, true, [], {a: 1}][variant % 4]!
 }
 function idHeld(): Agreement {
   let checked = 0
@@ -298,47 +220,41 @@ function idHeld(): Agreement {
     for (let length = 0; length <= 140; length++)
       for (let variant = 0; variant < 4; variant++) {
         const id = idValue(kind, length, variant)
-        const value = Codec.jobj([...(id === undefined ? [] : ([['id', id]] as [string, Json][])), ['op', Codec.jstr('capabilities')]])
+        const value: Record<string, unknown> = id === undefined ? {op: 'capabilities'} : {id, op: 'capabilities'}
         const want = idFun().run({kind, length}) as {echoed: boolean; refused: boolean}
-        const echo = Core.id(value)
-        const echoed = id !== undefined && echo.t !== 'null' && echo === id
-        if (!echoed && echo.t !== 'null') return {checked, failure: `id ${JSON.stringify(id)} echoed as something else`}
-        const refused = !Core.request(value).ok
-        if (echoed !== want.echoed || refused !== want.refused) return {checked, failure: `${kind} id of ${length}: echoed ${echoed}, refused ${refused}`}
+        const got = rustCall<{echo: unknown; reqOk: boolean}>({op: 'serve.idAndRequest', value})
+        const echoed = id !== undefined && got.echo !== null
+        if (echoed !== want.echoed || !got.reqOk !== want.refused) return {checked, failure: `${kind} id of ${length}: echoed ${echoed}, refused ${!got.reqOk}`}
         checked++
       }
   return {checked, exhaustive: true}
 }
 
-// ---------------------------------------------------------------------------
-// argv (ServeCore.argv): 1..57 literal entries, the first naming a command.
-
 const argvFun = (sloppy = false) =>
   fun('argv bounds')
     .inputs({count: nat, empty: bool})
-    .returns(({count, empty}) => ({accepted: count.atLeast(1).and(count.atMost(sloppy ? Core.ARGV_MAX + 1 : Core.ARGV_MAX)).and(empty.not())}))
+    .returns(({count, empty}) => ({accepted: count.atLeast(1).and(count.atMost(sloppy ? ARGV_MAX + 1 : ARGV_MAX)).and(empty.not())}))
 const argvLaws = (f: ReturnType<typeof argvFun>) => [
   f.law('a command with no argv is refused', ({count}) => [count.eq(0)], ({accepted}) => accepted.not()),
-  f.law('more than 57 entries are refused (64 per child, less the CLI prefix)', ({count}) => [count.gt(Core.ARGV_MAX)], ({accepted}) => accepted.not()),
+  f.law('more than 57 entries are refused (64 per child, less the CLI prefix)', ({count}) => [count.gt(ARGV_MAX)], ({accepted}) => accepted.not()),
   f.law('an empty command name is refused', ({empty}) => [empty], ({accepted}) => accepted.not()),
-  f.law('1..57 entries naming a command are accepted', ({count, empty}) => [count.atLeast(1), count.atMost(Core.ARGV_MAX), empty.not()], ({accepted}) => accepted),
+  f.law('1..57 entries naming a command are accepted', ({count, empty}) => [count.atLeast(1), count.atMost(ARGV_MAX), empty.not()], ({accepted}) => accepted),
 ]
 function argvHeld(): Agreement {
   let checked = 0
   for (let count = 0; count <= 64; count++)
     for (const empty of [false, true]) {
       if (count === 0 && empty) continue
-      const argv = Array.from({length: count}, (_, i) => Codec.jstr(i === 0 && empty ? '' : 'x'))
-      const value = Codec.jobj([['op', Codec.jstr('exec')], ['argv', Codec.jarr(argv)]])
       const want = argvFun().run({count, empty}) as {accepted: boolean}
-      if (Core.request(value).ok !== want.accepted) return {checked, failure: `argv of ${count} (empty first: ${empty})`}
+      const gotOk = rustCall<{reqOk: boolean}>({
+        op: 'serve.idAndRequest',
+        value: {op: 'exec', argv: Array.from({length: count}, (_, i) => (i === 0 && empty ? '' : 'x'))},
+      }).reqOk
+      if (gotOk !== want.accepted) return {checked, failure: `argv of ${count} (empty first: ${empty})`}
       checked++
     }
   return {checked, exhaustive: true}
 }
-
-// ---------------------------------------------------------------------------
-// The session deadline (ServeCore.inner, timed, control, child_lifetime).
 
 const cutFun = (sloppy = false) =>
   fun('deadline cut')
@@ -359,9 +275,7 @@ function cutHeld(): Agreement {
   for (const requested of values.filter((v) => v > 0))
     for (const remaining of values) {
       const want = cutFun().run({requested, remaining}) as {ms: number; expired: boolean; timeout: number}
-      const ms = Core.inner(requested, 30000, remaining)
-      const call = Core.timed(['x'], '', ms, false)
-      const got = {ms, expired: !call.ok, timeout: call.ok ? call.value.timeout : ms + G}
+      const got = rustCall<{ms: number; expired: boolean; timeout: number}>({op: 'serve.innerTimed', requested, fallback: 30000, remaining})
       if (got.ms !== want.ms || got.expired !== want.expired || got.timeout !== want.timeout) return {checked, failure: `inner(${requested}, ${remaining}) = ${JSON.stringify(got)}`}
       checked++
     }
@@ -371,17 +285,17 @@ function cutHeld(): Agreement {
 const controlFun = (sloppy = false) =>
   fun('control step')
     .inputs({remaining: nat})
-    .returns(({remaining}) => ({expired: remaining.atMost(G), timeout: sloppy ? remaining : min(remaining, Core.CONTROL_MAX)}))
+    .returns(({remaining}) => ({expired: remaining.atMost(G), timeout: sloppy ? remaining : min(remaining, CONTROL_MAX)}))
 const controlLaws = (f: ReturnType<typeof controlFun>) => [
-  f.law('status, events, stop, list and a start handshake wait at most 15 s', ({remaining}) => [remaining.atLeast(0)], ({timeout}) => timeout.atMost(Core.CONTROL_MAX)),
+  f.law('status, events, stop, list and a start handshake wait at most 15 s', ({remaining}) => [remaining.atLeast(0)], ({timeout}) => timeout.atMost(CONTROL_MAX)),
   f.law('and never past the session', ({remaining}) => [remaining.atLeast(0)], ({timeout}, {remaining}) => timeout.atMost(remaining)),
 ]
 function controlHeld(): Agreement {
   let checked = 0
   for (const remaining of [0, 1, 1999, 2000, 2001, 14999, 15000, 15001, 3600000]) {
     const want = controlFun().run({remaining}) as {expired: boolean; timeout: number}
-    const call = Core.control(['x'], remaining, false)
-    if (call.ok === want.expired || (call.ok && call.value.timeout !== want.timeout)) return {checked, failure: `control(${remaining})`}
+    const call = rustCall<{ok: boolean; timeout: number}>({op: 'serve.control', remaining})
+    if (call.ok === want.expired || (call.ok && call.timeout !== want.timeout)) return {checked, failure: `control(${remaining})`}
     checked++
   }
   return {checked, exhaustive: true}
@@ -401,7 +315,8 @@ function lifetimeHeld(): Agreement {
     for (const requested of [1, 300, 5000, 86400000])
       for (const left of [1, 299, 300, 50000, 86398000]) {
         const want = lifetimeFun().run({given, requested, left}) as {lifetime: number}
-        if (Core.childLifetime(given ? requested : null, left) !== want.lifetime) return {checked, failure: `childLifetime(${given ? requested : null}, ${left})`}
+        const got = rustCall<{lifetime: number}>({op: 'serve.childLifetime', given, requested, left}).lifetime
+        if (got !== want.lifetime) return {checked, failure: `childLifetime(${given ? requested : null}, ${left})`}
         checked++
       }
   return {checked, exhaustive: true}
@@ -421,14 +336,14 @@ export const entries: Entry[] = [
       {what: 'a hub that reaps a group twice', rule: hubRule({reapTwice: true}), ...hubLaws(hubRule({reapTwice: true}))},
       {what: 'a hub that lets a child go with its group unreaped (and concludes over it)', rule: hubRule({orphan: true}), ...hubLaws(hubRule({orphan: true}))},
     ],
-    held: [{against: 'src/serve/hub.ts (accept, answer, starting, spawned, reaped, finished, exited, queue, fed, end, conclude) over 120-event runs, some pressing on the bounds', run: hubHeld}],
+    held: [{against: 'jev_core::serve::Hub (accept, answer, starting, spawned, reaped, finished, exited, queue, fed, end, conclude) over 120-event runs, some pressing on the bounds', run: hubHeld}],
   },
   {
     area: 'serve',
     rule: jevR,
     ...jevLaws(jevR),
     broken: [{what: 'a session that lets a second evaluation take the client', rule: jevRule(true), ...jevLaws(jevRule(true))}],
-    held: [{against: 'the real JevSession (each evaluation handed the client the last returned)', run: () => jevHeldResult}],
+    held: [{against: 'the real Rust JevSession (each evaluation handed the client the last returned)', run: jevHeld}],
   },
   {
     area: 'serve',

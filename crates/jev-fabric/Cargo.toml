@@ -1,0 +1,42 @@
+[package]
+name = "jev-fabric"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust process orchestration with typed, explicit Jev decisions"
+
+[lib]
+name = "jev_fabric"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jev-fabric"
+path = "src/main.rs"
+
+[features]
+default = ["http"]
+http = ["dep:ureq", "dep:rustls", "dep:rustls-pemfile"]
+
+[dependencies]
+jev-core = { path = "../jev-core" }
+# Validated upfront in the vertical slice so Forge + cargo-portable cross-builds
+# exercise our production HTTP/TLS stack (pooled HTTPS, rustls + ring, webpki-roots,
+# no aws-lc-sys / cmake / platform-verifier OS framework deps).
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

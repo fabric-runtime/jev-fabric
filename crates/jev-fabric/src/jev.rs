@@ -1,0 +1,485 @@
+//! Legacy Jev client, credentials, bounded input reading, HTTPS transport
+//! dispatch (`auto`/`pooled`/`exec`), and serialized `serve` session
+//! (`src/jev/{credentials,http,jev,session,input,cli}.ts`).
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use jev_core::codec::{self, Json};
+use jev_core::jev_client::{self as policy, Client, EvalStep, Settings};
+use jev_core::jev_http::{self as http_policy, Transport};
+use jev_core::result::{fail, CoreResult};
+use jev_core::text::{cp_length, trim};
+use jev_core::time as time_core;
+use jev_core::wire;
+
+#[cfg(feature = "http")]
+use crate::http::HttpClient;
+use crate::proc;
+
+pub const MAX_TIMEOUT: u64 = 3_600_000;
+pub const JEV_TIMEOUT_DEFAULT: u64 = 30_000;
+pub const COMMAND_TIMEOUT_MS: u64 = 5_000;
+pub const CRED_OUTPUT_LIMIT: usize = 16_384;
+pub const READ_LIMIT: usize = 1_048_577;
+
+fn env_var(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+// ---- Bounded UTF-8 input files (`src/jev/input.ts`) -------------------------
+
+#[cfg(unix)]
+pub fn read_input_limit(path: &str, limit: usize) -> CoreResult<String> {
+    let argv = vec!["/bin/cat".to_string(), "--".to_string(), path.to_string()];
+    let raw = match proc::capture(&argv, b"", 5_000, limit, None, None) {
+        Ok(r) => r,
+        Err(_) => return fail(1, "Unable to read input file"),
+    };
+    if raw.code != 0 || raw.flags != 0 {
+        return fail(1, "Unable to read bounded UTF-8 input file");
+    }
+    codec::decode_utf8_with_limit(&raw.stdout, limit)
+}
+
+#[cfg(windows)]
+pub fn read_input_limit(path: &str, limit: usize) -> CoreResult<String> {
+    use std::fs::File;
+    use std::io::Read;
+    let f = File::open(path).map_err(|_| jev_core::result::ErrInfo::new(1, "Unable to read bounded UTF-8 input file"))?;
+    let mut buf = Vec::new();
+    let mut reader = f.take((limit + 1) as u64);
+    if reader.read_to_end(&mut buf).is_err() || buf.len() > limit {
+        return fail(1, "Unable to read bounded UTF-8 input file");
+    }
+    codec::decode_utf8_with_limit(&buf, limit)
+}
+
+pub fn read_input(path: &str) -> CoreResult<String> {
+    read_input_limit(path, READ_LIMIT)
+}
+
+// ---- Credentials (`src/jev/credentials.ts`) ---------------------------------
+
+pub fn resolve_credential(key: &str, command: &str, timeout: u64) -> CoreResult<String> {
+    if !trim(key).is_empty() {
+        return http_policy::check_credential(key);
+    }
+    if command.is_empty() {
+        return fail(1, "Missing provider key or JEV_CREDENTIAL_COMMAND");
+    }
+    let argv = http_policy::cred_command(command)?;
+    let raw = proc::capture(
+        &argv,
+        b"",
+        timeout.min(COMMAND_TIMEOUT_MS),
+        CRED_OUTPUT_LIMIT,
+        None,
+        None,
+    );
+    match raw {
+        Ok(r) => http_policy::cred_captured(Ok((r.code, r.flags, &r.stdout))),
+        Err(e) => http_policy::cred_captured(Err(e)),
+    }
+}
+
+// ---- HTTPS POST (`src/jev/http.ts`) -----------------------------------------
+
+fn post_exec(url: &str, key: &str, body: &str, timeout_ms: u64) -> CoreResult<Vec<u8>> {
+    let plan = http_policy::request(url, key, body, timeout_ms)?;
+    let argv: Vec<String> = http_policy::ARGV.iter().map(|s| s.to_string()).collect();
+    let raw = proc::capture(
+        &argv,
+        plan.config.as_bytes(),
+        plan.timeout,
+        http_policy::CAPTURE_LIMIT,
+        None,
+        None,
+    )
+    .map(|r| (r.code, r.flags, r.stdout));
+    http_policy::captured(raw)
+}
+
+#[cfg(feature = "http")]
+fn post_pooled(
+    url: &str,
+    key: &str,
+    body: &str,
+    timeout_ms: u64,
+    cached_client: Option<&HttpClient>,
+) -> Result<(u16, Vec<u8>), bool> {
+    let ca = std::env::var("CURL_CA_BUNDLE").ok();
+    let owned;
+    let client = match cached_client {
+        Some(c) if ca.as_deref().unwrap_or("").is_empty() => c,
+        _ => {
+            owned = HttpClient::new(ca.as_deref()).map_err(|_| false)?;
+            &owned
+        }
+    };
+    let auth = format!("Bearer {}", key);
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("Accept-Encoding", "identity"),
+        ("Authorization", auth.as_str()),
+    ];
+    client
+        .post_bounded(url, &headers, body, timeout_ms, http_policy::BODY_LIMIT)
+        .map_err(|_| false)
+}
+
+#[cfg(not(feature = "http"))]
+fn post_pooled(
+    _url: &str,
+    _key: &str,
+    _body: &str,
+    _timeout_ms: u64,
+    _cached_client: Option<&()>,
+) -> Result<(u16, Vec<u8>), bool> {
+    Err(true)
+}
+
+pub fn post_https(
+    url: &str,
+    key: &str,
+    body: &str,
+    timeout_ms: u64,
+    #[cfg(feature = "http")] cached_client: Option<&HttpClient>,
+) -> CoreResult<Vec<u8>> {
+    let mode = http_policy::transport(&env_var("JEV_FABRIC_HTTP"))?;
+    if mode == Transport::Exec || !http_policy::valid(url, key, body, timeout_ms) {
+        return post_exec(url, key, body, timeout_ms);
+    }
+    #[cfg(feature = "http")]
+    let res = post_pooled(url, key, body, timeout_ms, cached_client);
+    #[cfg(not(feature = "http"))]
+    let res = post_pooled(url, key, body, timeout_ms, None);
+    match res {
+        Ok((code, bytes)) => http_policy::pooled_status(code, bytes),
+        Err(false) => http_policy::transport_failed(),
+        Err(true) => {
+            if mode == Transport::Auto {
+                post_exec(url, key, body, timeout_ms)
+            } else {
+                http_policy::unavailable()
+            }
+        }
+    }
+}
+
+// ---- Client creation & evaluation (`src/jev/jev.ts`) ------------------------
+
+pub fn jev_timeout() -> CoreResult<u64> {
+    let raw = env_var("JEV_FABRIC_JEV_TIMEOUT_MS");
+    time_core::config(&raw, JEV_TIMEOUT_DEFAULT, MAX_TIMEOUT)
+}
+
+fn settings_valid(timeout: u64, model: &str) -> bool {
+    (1..=MAX_TIMEOUT).contains(&timeout) && cp_length(model) <= 128
+}
+
+pub fn from_env(timeout_ms: u64, max_evaluations: u64, max_tokens: u64) -> CoreResult<Client> {
+    let r = policy::route(&env_var("JEV_PROVIDER"))?;
+    let override_model = env_var("JEV_MODEL");
+    let command = env_var("JEV_CREDENTIAL_COMMAND");
+    let key = env_var(r.key_env);
+    let model = policy::pick_model(&override_model, r.model).to_string();
+    let valid = settings_valid(timeout_ms, &model);
+    policy::make(
+        Settings {
+            endpoint: r.endpoint.to_string(),
+            model,
+            command,
+            timeout: timeout_ms,
+        },
+        key,
+        max_evaluations,
+        max_tokens,
+        valid,
+    )
+}
+
+pub fn connect(max_evaluations: u64, max_tokens: u64) -> CoreResult<Client> {
+    let ms = jev_timeout()?;
+    from_env(ms, max_evaluations, max_tokens)
+}
+
+pub fn evaluate(
+    c: Client,
+    request_json: &str,
+    #[cfg(feature = "http")] cached_client: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    let origin = Instant::now();
+    let mut step = policy::start_evaluation(c, request_json);
+    loop {
+        step = match step {
+            EvalStep::NeedStartNow(w) => w.resume(origin.elapsed().as_millis() as u64),
+            EvalStep::NeedCredential {
+                walk,
+                key,
+                command,
+                timeout,
+            } => walk.resume(resolve_credential(&key, &command, timeout)),
+            EvalStep::NeedPostNow(w) => w.resume(origin.elapsed().as_millis() as u64),
+            EvalStep::NeedPost {
+                walk,
+                url,
+                key,
+                body,
+                timeout_ms,
+            } => {
+                #[cfg(feature = "http")]
+                let res = post_https(&url, &key, &body, timeout_ms, cached_client);
+                #[cfg(not(feature = "http"))]
+                let res = post_https(&url, &key, &body, timeout_ms);
+                walk.resume(res)
+            }
+            EvalStep::Done(next, res) => return (next, res),
+        };
+    }
+}
+
+pub fn evaluate_within(
+    c: Client,
+    request_json: &str,
+    ms: u64,
+    #[cfg(feature = "http")] cached_client: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    if ms == 0 {
+        return (c, fail(124, "scope deadline expired before Jev evaluation"));
+    }
+    let orig_settings = c.settings.clone();
+    let mut lowered = c.settings;
+    lowered.timeout = ms;
+    let lowered_client = Client {
+        settings: lowered,
+        budget: c.budget,
+        key: c.key,
+    };
+    #[cfg(feature = "http")]
+    let (after, res) = evaluate(lowered_client, request_json, cached_client);
+    #[cfg(not(feature = "http"))]
+    let (after, res) = evaluate(lowered_client, request_json);
+    (
+        Client {
+            settings: orig_settings,
+            budget: after.budget,
+            key: after.key,
+        },
+        res,
+    )
+}
+
+pub fn evaluate_for(
+    scope_remaining: u64,
+    c: Client,
+    request_json: &str,
+    cap: u64,
+    #[cfg(feature = "http")] cached_client: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    if !(1..=MAX_TIMEOUT).contains(&cap) {
+        return (c, fail(2, "timeout must be an integer within the operation limit"));
+    }
+    let ms = scope_remaining.min(cap).min(c.settings.timeout);
+    #[cfg(feature = "http")]
+    {
+        evaluate_within(c, request_json, ms, cached_client)
+    }
+    #[cfg(not(feature = "http"))]
+    {
+        evaluate_within(c, request_json, ms)
+    }
+}
+
+pub fn evaluate_request(
+    scope_remaining: u64,
+    c: Client,
+    request_json: &str,
+    cap: u64,
+    provider: &str,
+    credential: &str,
+    #[cfg(feature = "http")] cached_client: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    if provider.is_empty() && credential.is_empty() {
+        #[cfg(feature = "http")]
+        return evaluate_for(scope_remaining, c, request_json, cap, cached_client);
+        #[cfg(not(feature = "http"))]
+        return evaluate_for(scope_remaining, c, request_json, cap);
+    }
+    let orig_settings = c.settings.clone();
+    let orig_key = c.key.clone();
+    if provider.is_empty() {
+        let borrowed = Client {
+            settings: c.settings,
+            budget: c.budget,
+            key: credential.to_string(),
+        };
+        #[cfg(feature = "http")]
+        let (after, res) = evaluate_for(scope_remaining, borrowed, request_json, cap, cached_client);
+        #[cfg(not(feature = "http"))]
+        let (after, res) = evaluate_for(scope_remaining, borrowed, request_json, cap);
+        return (
+            Client {
+                settings: orig_settings,
+                budget: after.budget,
+                key: orig_key,
+            },
+            res,
+        );
+    }
+    let r = match policy::route(provider) {
+        Ok(r) => r,
+        Err(e) => return (c, Err(e)),
+    };
+    let model = policy::pick_model(&env_var("JEV_MODEL"), r.model).to_string();
+    let provider_key = env_var(r.key_env);
+    let chosen = Settings {
+        endpoint: r.endpoint.to_string(),
+        model,
+        command: c.settings.command,
+        timeout: c.settings.timeout,
+    };
+    let borrowed = Client {
+        settings: chosen,
+        budget: c.budget,
+        key: if credential.is_empty() {
+            provider_key
+        } else {
+            credential.to_string()
+        },
+    };
+    #[cfg(feature = "http")]
+    let (after, res) = evaluate_for(scope_remaining, borrowed, request_json, cap, cached_client);
+    #[cfg(not(feature = "http"))]
+    let (after, res) = evaluate_for(scope_remaining, borrowed, request_json, cap);
+    (
+        Client {
+            settings: orig_settings,
+            budget: after.budget,
+            key: orig_key,
+        },
+        res,
+    )
+}
+
+// ---- Serialized session client (`src/jev/session.ts`) -----------------------
+
+pub struct JevSession {
+    inner: Mutex<Client>,
+    #[cfg(feature = "http")]
+    http: Option<HttpClient>,
+}
+
+impl JevSession {
+    pub fn new(client: Client) -> Self {
+        #[cfg(feature = "http")]
+        let http = HttpClient::new(std::env::var("CURL_CA_BUNDLE").ok().as_deref()).ok();
+        Self {
+            inner: Mutex::new(client),
+            #[cfg(feature = "http")]
+            http,
+        }
+    }
+
+    pub fn use_client<T>(&self, f: impl FnOnce(Client) -> (Client, T)) -> T {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = g.clone();
+        let (next, out) = f(taken);
+        *g = next;
+        out
+    }
+
+    pub fn evaluate_encoded(
+        &self,
+        scope_remaining: u64,
+        request_json: &str,
+        cap: u64,
+        provider: &str,
+        credential: &str,
+    ) -> CoreResult<String> {
+        self.use_client(|client| {
+            #[cfg(feature = "http")]
+            let (next, res) = evaluate_request(
+                scope_remaining,
+                client,
+                request_json,
+                cap,
+                provider,
+                credential,
+                self.http.as_ref(),
+            );
+            #[cfg(not(feature = "http"))]
+            let (next, res) = evaluate_request(
+                scope_remaining,
+                client,
+                request_json,
+                cap,
+                provider,
+                credential,
+            );
+            let encoded = match res {
+                Ok(v) => codec::encode(&v),
+                Err(e) => Err(e),
+            };
+            (next, encoded)
+        })
+    }
+
+    pub fn evaluate_decision_encoded(
+        &self,
+        scope_remaining: u64,
+        request_json: &str,
+        credential: &str,
+        cap: u64,
+    ) -> CoreResult<String> {
+        self.use_client(|client| {
+            #[cfg(feature = "http")]
+            let res = crate::decision::decision::evaluate_for(
+                scope_remaining,
+                client,
+                request_json,
+                credential,
+                cap,
+                self.http.as_ref(),
+            );
+            #[cfg(not(feature = "http"))]
+            let res = crate::decision::decision::evaluate_for(
+                scope_remaining,
+                client,
+                request_json,
+                credential,
+                cap,
+            );
+            crate::decision::decision::encoded(res)
+        })
+    }
+}
+
+// ---- CLI entry points (`src/jev/cli.ts`) ------------------------------------
+
+pub fn jev_file(timeout: &str, path: &str, tokens: Option<&str>) -> CoreResult<String> {
+    let ms = time_core::read_u32(timeout);
+    let limit = match tokens {
+        None => Some(100_000),
+        Some(raw) => time_core::read_u32(raw),
+    };
+    let (Some(ms), Some(limit)) = (ms, limit) else {
+        return fail(2, "Jev timeout and token limit must be integers");
+    };
+    let request = read_input(path)?;
+    let client = from_env(ms as u64, 1, limit as u64)?;
+    #[cfg(feature = "http")]
+    let http = HttpClient::new(std::env::var("CURL_CA_BUNDLE").ok().as_deref()).ok();
+    #[cfg(feature = "http")]
+    let (_, res) = evaluate(client, &request, http.as_ref());
+    #[cfg(not(feature = "http"))]
+    let (_, res) = evaluate(client, &request);
+    let value = res?;
+    codec::encode(&value)
+}
+
+pub fn validate_file(path: &str) -> CoreResult<String> {
+    let text = read_input(path)?;
+    let value = wire::request(&text)?;
+    codec::encode(&value)
+}

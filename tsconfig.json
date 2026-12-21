@@ -1,18 +1,24 @@
 {
-  // Everything that runs on Bun: the implementation, its laws and tests, and
-  // the examples (`jev-fabric` resolves to src/lib.ts through package.json
-  // "exports"). tsconfig.node.json checks the code that must run on Node.
+  // TypeScript sources: native gdp-wired laws, conformance tests, scripts, and
+  // the TypeScript `serve` client. The runtime binary itself is 100% native Rust.
   "compilerOptions": {
     "target": "ES2023",
     "module": "Preserve",
     "moduleResolution": "Bundler",
     "allowImportingTsExtensions": true,
-    "types": ["bun"],
+    "types": ["bun", "node"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noEmit": true,
     "erasableSyntaxOnly": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "laws/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "examples/native/**/*.ts", "examples/browser/**/*.ts"]
+  "include": [
+    "laws/**/*.ts",
+    "test/**/*.ts",
+    "scripts/**/*.ts",
+    "clients/typescript/**/*.ts",
+    "examples/clients/**/*.ts",
+    "examples/browser/**/*.ts"
+  ]
 }

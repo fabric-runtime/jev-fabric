@@ -1,0 +1,308 @@
+//! One decision evaluation on the session's Jev client & budget
+//! (`src/decision/decision.ts`).
+
+use std::time::Instant;
+
+use jev_core::codec::{self, field, Json};
+use jev_core::decision::decision_core::{self as d, Usage};
+use jev_core::decision::http_core::{self as http_policy, Exchange};
+use jev_core::decision::targets_core::PreparedTarget;
+use jev_core::decision::wire;
+use jev_core::jev_client::{self as jev_policy, Client};
+use jev_core::jev_core::{self as budget_core, Budget};
+use jev_core::result::{fail, CoreResult};
+
+#[cfg(feature = "http")]
+use crate::http::HttpClient;
+use crate::jev;
+
+use super::{http, local, targets};
+
+fn env_var(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+pub fn credential_env(name: &str) -> String {
+    let alias = |primary: &str, other: &str| {
+        let p = env_var(primary);
+        if p.is_empty() {
+            env_var(other)
+        } else {
+            p
+        }
+    };
+    match name {
+        "CLOUDFLARE_API_TOKEN" => alias("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY"),
+        "GEMINI_API_KEY" => alias("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        other => env_var(other),
+    }
+}
+
+struct Ctx {
+    settings: jev_policy::Settings,
+    original: Budget,
+    cached: String,
+}
+
+impl Ctx {
+    fn back(self, b: Budget, result: CoreResult<Json>) -> (Client, CoreResult<Json>) {
+        (
+            Client {
+                settings: self.settings,
+                budget: b,
+                key: self.cached,
+            },
+            result,
+        )
+    }
+}
+
+fn normalized(
+    c: Ctx,
+    b: Budget,
+    reason: &str,
+    prepared: &PreparedTarget,
+    text: &str,
+    usage: Usage,
+    result: CoreResult<Json>,
+) -> (Client, CoreResult<Json>) {
+    match result {
+        Ok(v) => c.back(b, Ok(d::decorate(d::status(v), b, reason))),
+        Err(e) => c.back(
+            b,
+            Ok(d::decorate(
+                d::invalid_response(&prepared.config, text, usage, &e),
+                b,
+                reason,
+            )),
+        ),
+    }
+}
+
+fn responded(
+    c: Ctx,
+    b: Budget,
+    prepared: &PreparedTarget,
+    text: &str,
+    http_status: u16,
+) -> (Client, CoreResult<Json>) {
+    let cfg = &prepared.config;
+    let usage = d::usage_of(wire::raw_usage(text, &cfg.api));
+    let reply = if (200..300).contains(&http_status) {
+        wire::reply(text, &prepared.request, &cfg.provider, &cfg.api, &cfg.model)
+    } else {
+        fail(
+            http_status as i32,
+            format!("decision HTTP status {}", http_status),
+        )
+    };
+    let (next, reason) = d::account(b, usage);
+    normalized(c, next, reason, prepared, text, usage, reply)
+}
+
+fn received(
+    c: Ctx,
+    b: Budget,
+    prepared: &PreparedTarget,
+    response: CoreResult<Exchange>,
+) -> (Client, CoreResult<Json>) {
+    let ex = match response {
+        Ok(e) => e,
+        Err(e) => return c.back(d::stop_budget(b), Err(e)),
+    };
+    let status = ex.status;
+    let text = codec::decode_utf8_with_limit(&ex.bytes, d::LIMIT);
+    let (client, result) = match text {
+        Ok(t) => responded(c, b, prepared, &t, status),
+        Err(e) => c.back(d::stop_budget(b), Err(e)),
+    };
+    (client, d::with_http_status(result, status))
+}
+
+fn local_returned(c: Ctx, b: Budget, result: CoreResult<Json>) -> (Client, CoreResult<Json>) {
+    let value = match result {
+        Ok(v) => v,
+        Err(e) => return c.back(d::stop_budget(b), Err(e)),
+    };
+    let u = d::usage_of(wire::maybe_usage(
+        field(&value, "usage"),
+        "input_tokens",
+        "output_tokens",
+    ));
+    let (next, reason) = d::account(b, u);
+    c.back(next, Ok(d::decorate(d::status(value), next, reason)))
+}
+
+fn send(
+    c: Ctx,
+    b: Budget,
+    prepared: &PreparedTarget,
+    key: &str,
+    timeout: u64,
+    #[cfg(feature = "http")] cached: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    let cfg = &prepared.config;
+    if cfg.api == "llama-cpp" {
+        #[cfg(feature = "http")]
+        let res = local::evaluate(
+            &prepared.request,
+            &cfg.provider,
+            &cfg.model,
+            &cfg.endpoint,
+            key,
+            timeout,
+            cfg.allow_local,
+            cached,
+        );
+        #[cfg(not(feature = "http"))]
+        let res = local::evaluate(
+            &prepared.request,
+            &cfg.provider,
+            &cfg.model,
+            &cfg.endpoint,
+            key,
+            timeout,
+            cfg.allow_local,
+        );
+        return local_returned(c, b, res);
+    }
+    let extra = wire::headers(&prepared.request, &cfg.provider, &cfg.api);
+    #[cfg(feature = "http")]
+    let response = http::exchange_with(
+        &cfg.endpoint,
+        key,
+        &prepared.body,
+        timeout,
+        cfg.allow_local,
+        &cfg.auth,
+        &extra,
+        cached,
+    );
+    #[cfg(not(feature = "http"))]
+    let response = http::exchange_with(
+        &cfg.endpoint,
+        key,
+        &prepared.body,
+        timeout,
+        cfg.allow_local,
+        &cfg.auth,
+        &extra,
+    );
+    received(c, b, prepared, response)
+}
+
+pub fn evaluate(
+    client: Client,
+    request_json: &str,
+    credential: &str,
+    #[cfg(feature = "http")] cached: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    let started = Instant::now();
+    let timeout = client.settings.timeout;
+    let c = Ctx {
+        settings: client.settings,
+        original: client.budget,
+        cached: client.key,
+    };
+    let prepared = match targets::resolve(request_json) {
+        Ok(p) => p,
+        Err(e) => {
+            let orig = c.original;
+            return c.back(orig, Err(e));
+        }
+    };
+    let Some(reservation) = budget_core::reserve(c.original) else {
+        let orig = c.original;
+        return c.back(orig, fail(1, "decision budget exhausted"));
+    };
+
+    let elapsed = started.elapsed().as_millis() as u64;
+    if elapsed >= timeout {
+        let orig = c.original;
+        return c.back(orig, fail(124, "decision deadline expired before credentials"));
+    }
+    let left = timeout - elapsed;
+    let cfg = &prepared.config;
+    let inherited = credential_env(&cfg.key_env);
+    let command = env_var("DECISION_CREDENTIAL_COMMAND");
+    let key = jev_policy::pick_model(credential, &inherited);
+    let anonymous = cfg.allow_local
+        && cfg.auth == "bearer"
+        && http_policy::is_local(&cfg.endpoint)
+        && key.is_empty()
+        && command.is_empty();
+    let resolved = if anonymous {
+        Ok(String::new())
+    } else {
+        jev::resolve_credential(key, &command, left)
+    };
+    let resolved_key = match resolved {
+        Ok(k) => k,
+        Err(e) => {
+            let orig = c.original;
+            return c.back(orig, Err(e));
+        }
+    };
+    let elapsed2 = started.elapsed().as_millis() as u64;
+    if elapsed2 >= timeout {
+        let orig = c.original;
+        return c.back(orig, fail(124, "decision deadline expired before dispatch"));
+    }
+    #[cfg(feature = "http")]
+    {
+        send(c, reservation, &prepared, &resolved_key, timeout - elapsed2, cached)
+    }
+    #[cfg(not(feature = "http"))]
+    {
+        send(c, reservation, &prepared, &resolved_key, timeout - elapsed2)
+    }
+}
+
+pub fn evaluate_for(
+    scope_remaining: u64,
+    client: Client,
+    request_json: &str,
+    credential: &str,
+    cap: u64,
+    #[cfg(feature = "http")] cached: Option<&HttpClient>,
+) -> (Client, CoreResult<Json>) {
+    let bounded = cap.min(client.settings.timeout);
+    if !(1..=3_600_000).contains(&bounded) {
+        return (
+            client,
+            fail(2, "timeout must be an integer within the operation limit"),
+        );
+    }
+    let ms = scope_remaining.min(bounded);
+    if ms == 0 {
+        return (client, fail(124, "scope deadline expired before decision"));
+    }
+    let orig_settings = client.settings.clone();
+    let mut lowered = client.settings;
+    lowered.timeout = ms;
+    let lowered_client = Client {
+        settings: lowered,
+        budget: client.budget,
+        key: client.key,
+    };
+    #[cfg(feature = "http")]
+    let (after, res) = evaluate(lowered_client, request_json, credential, cached);
+    #[cfg(not(feature = "http"))]
+    let (after, res) = evaluate(lowered_client, request_json, credential);
+    (
+        Client {
+            settings: orig_settings,
+            budget: after.budget,
+            key: after.key,
+        },
+        res,
+    )
+}
+
+pub fn encoded((c, res): (Client, CoreResult<Json>)) -> (Client, CoreResult<String>) {
+    let out = match res {
+        Ok(v) => d::encode(&v),
+        Err(e) => Err(e),
+    };
+    (c, out)
+}

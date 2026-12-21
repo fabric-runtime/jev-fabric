@@ -1,47 +1,87 @@
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo directly"
+          fi
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun run typecheck
-      - run: bun run test:unit
-      - run: bun run laws
-      - run: bun scripts/laws-doc.ts --check
-      # Builds build/jev-fabric, then runs the black-box suite against it.
-      - run: bun run test:conformance
-      # Offline; python3 is preinstalled on both runners.
-      - run: python3 clients/python/test_jev_fabric.py
-        env:
-          JEV_FABRIC_BIN: build/jev-fabric
-      - run: sh scripts/smoke.sh build/jev-fabric
+      - name: Run Rust unit tests, typecheck, all 303 native gdp-wired laws, and conformance suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run typecheck
+          cargo test --workspace
+          bun run build
+          bun run laws/run.ts
+          bun scripts/laws-doc.ts --check
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            JEV_FABRIC_BIN=build/rust/jev-fabric.exe bun test test/rust/windows.test.ts
+          else
+            JEV_FABRIC_BIN=build/rust/jev-fabric bun test test/conformance test/rust/vertical.test.ts
+            JEV_FABRIC_BIN=build/rust/jev-fabric python3 clients/python/test_jev_fabric.py
+            sh scripts/smoke.sh build/rust/jev-fabric
+          fi
 
-  release-build:
-    # The release build as release.yml runs it: every platform cross-compiled
-    # on one Mac, packaged, then installed from the archives by install.sh.
-    runs-on: macos-latest
+  cross-build:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - run: sh scripts/build-release.sh
-      - name: Install from the archives
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+      - uses: messense/setup-cargo-portable@main
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+          prepare: "true"
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo-portable directly"
+          fi
+      - name: Cross-compile and audit all 6 targets (macOS, Linux static musl, Windows)
+        run: node scripts/build-rust.mjs --all-targets --audit
+      - name: Smoke-test Linux x64 static musl binary and package release archives
         run: |
           set -eux
+          ls -lh build/rust/*/jev-fabric*
+          sh scripts/smoke.sh build/rust/linux-x64/jev-fabric
+          sh scripts/package-release.sh linux-x64 build/rust/linux-x64/jev-fabric
+          sh scripts/package-release.sh linux-arm64 build/rust/linux-arm64/jev-fabric
+          sh scripts/package-release.sh darwin-arm64 build/rust/darwin-arm64/jev-fabric
+          sh scripts/package-release.sh darwin-x64 build/rust/darwin-x64/jev-fabric
+          sh scripts/package-release.sh win32-x64 build/rust/win32-x64/jev-fabric.exe
+          sh scripts/package-release.sh win32-arm64 build/rust/win32-arm64/jev-fabric.exe
+          (cd dist && sha256sum jev-fabric-*.tar.gz > SHA256SUMS)
           JEV_FABRIC_ARCHIVE_DIR="$PWD/dist" JEV_FABRIC_PREFIX="$RUNNER_TEMP/prefix" sh install.sh
           sh scripts/smoke.sh "$RUNNER_TEMP/prefix/bin/jev-fabric"
-          node scripts/package-npm.mjs dist "$RUNNER_TEMP/npm-out"
 
   install-script:
     runs-on: ubuntu-latest
