@@ -1,5 +1,16 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.0
+
+`jev-fabric` is now **100% native Rust**, built into a ~1.5–2.4 MB standalone executable with [Prism Forge](https://forge.prismsdk.dev/) and [`cargo-portable`](https://github.com/messense/cargo-portable). The ~90 MB Bun-compiled TypeScript runtime (`src/`) is gone.
+
+- **Unchanged wire & store contract**: Protocol 2, Store Format 1, every CLI verb (except dropped `run`), exit code, JSON receipt, `serve` JSONL protocol, legacy `jev`, and all 15 multi-provider `decide` presets.
+- **Native Windows support**: Full `win32-x64` and `win32-arm64` executables (UCRT-only `+crt-static`), Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Win32 file locking, and npm platform packages (`jev-fabric-win32-x64`, `jev-fabric-win32-arm64`).
+- **Static musl Linux**: `linux-x64` and `linux-arm64` are static musl binaries with zero glibc version floor.
+- **Size & latency**: 1.50 MB on macOS arm64 (~60× smaller than 0.10.x), ~12 ms `exec /bin/echo` round trip (~2.9× faster), ~2.4 MB `serve` idle RSS.
+- **Compiler-enforced `#![no_std]` pure core & 303/303 native `gdp-wired` laws**: `crates/jev-core` has zero external dependencies; all 303 law rows are proven natively in `gdp-wired` and held step-for-step against compiled Rust via `libjev_oracle` across macOS, Linux, and Windows.
+- **Breaking change — `run` removed**: The embedded Bun `run` verb and Bun-only `src/lib.ts` library have been removed (`jev-fabric -- run ...` exits 2 with a pointer to `serve`). Drive multi-step loops over `jev-fabric -- serve` using `clients/typescript/jev-fabric.ts` (`jev-fabric/client`) or `clients/python/jev_fabric.py`.
+
 ## Changes in 0.10.2
 
 - Gemini Decisions now defaults to `gemini-decision-2`. Existing Google AI Studio keys work. Set `model` to `gemini-decision-1` to retain the previous model.
@@ -70,11 +81,13 @@ npx skills add fabric-runtime/jev-fabric
 
 | Archive | Platform |
 | --- | --- |
-| `jev-fabric-darwin-arm64.tar.gz` | macOS 11+, Apple silicon (new) |
-| `jev-fabric-darwin-x64.tar.gz` | macOS 11+, Intel (new) |
-| `jev-fabric-darwin-universal.tar.gz` | macOS 11+, both (twice the download) |
-| `jev-fabric-linux-x64.tar.gz` | Linux x86_64, glibc 2.17+ |
-| `jev-fabric-linux-arm64.tar.gz` | Linux aarch64, glibc 2.17+ |
+| `jev-fabric-darwin-arm64.tar.gz` | macOS 11+, Apple silicon |
+| `jev-fabric-darwin-x64.tar.gz` | macOS 11+, Intel |
+| `jev-fabric-darwin-universal.tar.gz` | macOS 11+, universal |
+| `jev-fabric-linux-x64.tar.gz` | Linux x86_64, static musl |
+| `jev-fabric-linux-arm64.tar.gz` | Linux aarch64, static musl |
+| `jev-fabric-win32-x64.tar.gz` | Windows x64 (`+crt-static`) |
+| `jev-fabric-win32-arm64.tar.gz` | Windows arm64 (`+crt-static`) |
 
 The installer picks the archive for your Mac's architecture and falls back to
 the universal one for releases that lack it. Update later with
@@ -82,7 +95,6 @@ the universal one for releases that lack it. Update later with
 
 Each archive holds the `jev-fabric` executable, single-file Python and
 TypeScript clients (`clients/`) for `jev-fabric -- serve` sessions, the
-examples, the docs, the agent skill and `BUILD-PROVENANCE` (commit, Bun version,
-build run, the executable's SHA-256). Verify with `SHA256SUMS`; the installer
-does this for you. The `native/` Bend library is gone: `run` programs import
-the library the executable carries.
+examples, the docs, the agent skill and `BUILD-PROVENANCE` (commit, Rust
+version, build run, the executable's SHA-256). Verify with `SHA256SUMS`; the
+installer does this for you.

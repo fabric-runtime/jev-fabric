@@ -9,8 +9,8 @@ use crate::result::{fail, CoreResult};
 use crate::text::{cp_length, is_ascii_digits};
 use crate::time;
 
-pub const RELEASE: &str = "0.10.4";
-pub const VERSION: &str = "0.10.4-native";
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native");
 pub const PROTOCOL: u32 = 2;
 pub const STORE: u32 = 1;
 
