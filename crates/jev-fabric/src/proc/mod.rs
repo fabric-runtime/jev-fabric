@@ -6,9 +6,9 @@ mod unix;
 mod win;
 
 #[cfg(unix)]
-pub use unix::{cancel_scope, create_pipe, install_signal_scope, supervise_bytes};
+pub use unix::{cancel_scope, create_pipe, install_signal_scope, launchable, stdin_available, supervise_bytes};
 #[cfg(windows)]
-pub use win::{cancel_scope, create_pipe, install_signal_scope, supervise_bytes};
+pub use win::{cancel_scope, create_pipe, install_signal_scope, launchable, stdin_available, supervise_bytes};
 
 use std::fs::File;
 use std::sync::atomic::AtomicBool;

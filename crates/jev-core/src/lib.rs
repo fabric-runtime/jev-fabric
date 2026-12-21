@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod print;
 pub mod report;
 pub mod result;
+pub mod serve;
 pub mod spool;
 pub mod store;
 pub mod streams;

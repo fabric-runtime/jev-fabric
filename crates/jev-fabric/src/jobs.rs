@@ -93,9 +93,13 @@ pub struct Cursor {
 
 impl Cursor {
     pub fn new(file: File, rolling: bool) -> Self {
+        Self::at(file, 0, rolling)
+    }
+
+    pub fn at(file: File, offset: u64, rolling: bool) -> Self {
         Self {
             file,
-            offset: 0,
+            offset,
             decoder: Decoder::empty(),
             rolling,
         }
@@ -700,12 +704,15 @@ pub fn inspect_one(id: &str, sessions: bool) -> Option<core::Entry> {
     }
 }
 
+pub fn inspect_all(ids: &[String], sessions: bool) -> Vec<core::Entry> {
+    ids.iter()
+        .filter_map(|id| inspect_one(id, sessions))
+        .collect()
+}
+
 pub fn list(out: &mut dyn FnMut(&str)) -> CoreResult<()> {
     let (ids, truncated) = store::list_ids(MAX_JOBS)?;
-    let entries: Vec<core::Entry> = ids
-        .iter()
-        .filter_map(|id| inspect_one(id, false))
-        .collect();
+    let entries = inspect_all(&ids, false);
     out(&core::list_json(&entries, truncated));
     Ok(())
 }

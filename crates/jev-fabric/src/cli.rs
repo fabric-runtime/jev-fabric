@@ -40,7 +40,7 @@ fn finish(code: i32) -> i32 {
     }
 }
 
-fn platform() -> String {
+pub fn platform() -> String {
     cli::platform_of(std::env::consts::OS, std::env::consts::ARCH)
 }
 
@@ -155,6 +155,9 @@ fn dispatch(args: &[String]) -> i32 {
     }
     if verb == "watch" {
         return run_lines(|out| monitor::command(args, out, None));
+    }
+    if verb == "serve" {
+        return crate::serve::serve_main(&args[1..]);
     }
     #[cfg(feature = "http")]
     if verb == "__probe-http-init" && n == 1 {

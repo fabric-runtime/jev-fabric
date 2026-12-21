@@ -78,6 +78,14 @@ pub fn cancel_scope() {
     }
 }
 
+pub fn launchable() -> bool {
+    INTERRUPT.load(Ordering::SeqCst) == 0
+}
+
+pub fn stdin_available() -> bool {
+    unsafe { libc::fcntl(0, libc::F_GETFL) >= 0 }
+}
+
 pub fn create_pipe() -> CoreResult<(File, File)> {
     let (r, w) = sys::pipe_cloexec()
         .map_err(|e| jev_core::result::ErrInfo::new(e.0, "native pipe failed"))?;

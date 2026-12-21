@@ -71,6 +71,14 @@ pub fn cancel_scope() {
     INTERRUPT.store(15, Ordering::SeqCst);
 }
 
+pub fn launchable() -> bool {
+    INTERRUPT.load(Ordering::SeqCst) == 0
+}
+
+pub fn stdin_available() -> bool {
+    true
+}
+
 pub fn create_pipe() -> CoreResult<(File, File)> {
     let mut r: HANDLE = std::ptr::null_mut();
     let mut w: HANDLE = std::ptr::null_mut();

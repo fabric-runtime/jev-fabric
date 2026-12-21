@@ -9,6 +9,7 @@ use jev_core::jobs as jobs_core;
 use jev_core::monitor as monitor_core;
 use jev_core::print::{boolean, quote};
 use jev_core::result::ErrInfo;
+use jev_core::serve as serve_core;
 use jev_core::spool as spool_core;
 use jev_core::store as store_core;
 use jev_core::time as time_core;
@@ -19,6 +20,7 @@ struct OracleState {
     frame: monitor_core::Frame,
     model: monitor_core::Model,
     ring: jobs_core::Ring,
+    hub: serve_core::Hub,
 }
 
 fn oracle_state() -> &'static Mutex<OracleState> {
@@ -29,6 +31,7 @@ fn oracle_state() -> &'static Mutex<OracleState> {
             frame: monitor_core::Frame::default(),
             model: monitor_core::Model::default(),
             ring: jobs_core::Ring::empty(),
+            hub: serve_core::Hub::new(),
         })
     })
 }
@@ -608,6 +611,149 @@ fn handle(req: &Json) -> String {
                 }
                 Err(e) => format!("{{\"ok\":false,\"code\":{}}}", e.code),
             }
+        }
+        "serve.hubReset" => {
+            let mut st = oracle_state().lock().unwrap();
+            st.hub = serve_core::Hub::new();
+            "{\"ok\":true}".to_string()
+        }
+        "serve.hubStep" => {
+            let kind = str_field(req, "kind");
+            let dir = str_field(req, "dir");
+            let mut st = oracle_state().lock().unwrap();
+            let h = &mut st.hub;
+            let mut rejected = false;
+            match kind {
+                "line" => {
+                    if h.serving() {
+                        let _ = h.accept();
+                    } else {
+                        rejected = h.accept().is_err();
+                    }
+                }
+                "answer" => {
+                    if h.open > 0 {
+                        let _ = h.answer();
+                    } else {
+                        rejected = h.answer().is_err();
+                    }
+                }
+                "spawn" => {
+                    if h.room() && h.serving() {
+                        let _ = h.starting(dir);
+                    } else {
+                        rejected = h.starting(dir).is_err();
+                    }
+                }
+                "launch" => {
+                    let can = h
+                        .get(dir)
+                        .is_some_and(|c| c.live && c.group == serve_core::Group::None);
+                    if can {
+                        let _ = h.spawned(dir);
+                    } else {
+                        rejected = h.spawned(dir).is_err();
+                    }
+                }
+                "reap" => {
+                    let can = h
+                        .get(dir)
+                        .is_some_and(|c| c.group == serve_core::Group::Listed);
+                    if can {
+                        let _ = h.reaped(dir);
+                    } else {
+                        rejected = h.reaped(dir).is_err();
+                    }
+                }
+                "finish" => h.finished(dir),
+                "exit" => {
+                    let can = h
+                        .get(dir)
+                        .is_some_and(|c| c.group != serve_core::Group::Listed);
+                    if can {
+                        let _ = h.exited(dir);
+                    } else {
+                        rejected = h.exited(dir).is_err();
+                    }
+                }
+                "queue" => {
+                    let _ = h.queue(dir);
+                }
+                "fed" => h.fed(dir),
+                "end" => {
+                    let _ = h.end(0, "");
+                }
+                "settle" => {
+                    let _ = h.conclude();
+                }
+                _ => {}
+            }
+            let children_json: Vec<String> = h
+                .children
+                .iter()
+                .map(|(d, c)| {
+                    format!(
+                        "{{\"dir\":{},\"live\":{},\"finished\":{},\"pending\":{},\"listed\":{},\"reaped\":{}}}",
+                        quote(d),
+                        boolean(c.live),
+                        boolean(c.finished),
+                        c.pending,
+                        boolean(c.group == serve_core::Group::Listed),
+                        boolean(c.group == serve_core::Group::Reaped)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"rejected\":{},\"open\":{},\"accepted\":{},\"answered\":{},\"running\":{},\"ending\":{},\"concluded\":{},\"listedLen\":{},\"children\":[{}]}}",
+                boolean(rejected),
+                h.open,
+                h.accepted,
+                h.answered,
+                h.running(),
+                boolean(h.ending.is_some()),
+                boolean(h.concluded),
+                h.listed().len(),
+                children_json.join(",")
+            )
+        }
+        "serve.idAndRequest" => {
+            let Some(val) = field(req, "value") else {
+                return "{\"echo\":\"null\",\"reqOk\":false}".to_string();
+            };
+            let echo = serve_core::id(val);
+            let echo_str = codec::encode(&echo).unwrap_or_else(|_| "null".to_string());
+            let req_ok = serve_core::request(val).is_ok();
+            format!("{{\"echo\":{},\"reqOk\":{}}}", echo_str, boolean(req_ok))
+        }
+        "serve.innerTimed" => {
+            let requested = u64_field(req, "requested");
+            let fallback = u64_field(req, "fallback").unwrap_or(30_000);
+            let remaining = u64_field(req, "remaining").unwrap_or(0);
+            let ms = serve_core::inner(requested, fallback, remaining);
+            let call = serve_core::timed(vec!["x".to_string()], String::new(), ms, false);
+            let (expired, timeout) = match call {
+                Ok(c) => (false, c.timeout),
+                Err(_) => (true, ms + serve_core::GRACE),
+            };
+            format!(
+                "{{\"ms\":{},\"expired\":{},\"timeout\":{}}}",
+                ms,
+                boolean(expired),
+                timeout
+            )
+        }
+        "serve.control" => {
+            let remaining = u64_field(req, "remaining").unwrap_or(0);
+            match serve_core::control(vec!["x".to_string()], remaining, false) {
+                Ok(c) => format!("{{\"ok\":true,\"timeout\":{}}}", c.timeout),
+                Err(_) => "{\"ok\":false,\"timeout\":0}".to_string(),
+            }
+        }
+        "serve.childLifetime" => {
+            let given = bool_field(req, "given");
+            let requested = if given { u64_field(req, "requested") } else { None };
+            let left = u64_field(req, "left").unwrap_or(0);
+            format!("{{\"lifetime\":{}}}", serve_core::child_lifetime(requested, left))
         }
         _ => format!("{{\"ok\":false,\"message\":{}}}", quote("unknown op")),
     }

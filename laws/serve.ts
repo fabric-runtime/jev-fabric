@@ -22,6 +22,7 @@ import * as Core from '../src/serve/core.ts'
 import * as Hub from '../src/serve/hub.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {mapsHold, rand} from './kit.ts'
+import {RUST_LAWS, rustCall} from './rust-oracle.ts'
 
 const G = Core.GRACE
 
@@ -101,6 +102,62 @@ const hubHeld = (): Agreement => {
   let crowded = 0
   const a = mapsHold(hubR, 400, 0, (s) => {
     s.init({})
+    if (RUST_LAWS) {
+      rustCall({op: 'serve.hubReset'})
+      const spawned: number[] = []
+      let fresh = 0
+      const press = r(3)
+      for (let i = 0; i < 120; i++) {
+        const drawn: Kind = press === 1 && r(4) > 0 ? 'spawn' : press === 2 && r(5) > 0 ? (r(8) === 0 ? 'fed' : 'queue') : KINDS[r(KINDS.length)]!
+        const kind: Kind = spawned.length === 0 && ['launch', 'reap', 'finish', 'exit', 'queue', 'fed'].includes(drawn) ? 'line' : drawn
+        const c = kind === 'spawn' ? fresh : spawned.length === 0 ? 0 : press === 2 ? spawned[0]! : spawned[r(spawned.length)]!
+        const dir = `d${c}`
+        const res = rustCall<{
+          rejected: boolean
+          open: number
+          accepted: number
+          answered: number
+          running: number
+          ending: boolean
+          concluded: boolean
+          listedLen: number
+          children: {dir: string; live: boolean; finished: boolean; pending: number; listed: boolean; reaped: boolean}[]
+        }>({op: 'serve.hubStep', kind, dir})
+        if (kind === 'spawn' && !res.rejected && res.children.some((x) => x.dir === dir)) {
+          if (!spawned.includes(c)) {
+            spawned.push(c)
+            fresh++
+          }
+        }
+        const byDir = new Map(res.children.map((x) => [x.dir, x]))
+        const cells = (f: (x: {live: boolean; finished: boolean; pending: number; listed: boolean; reaped: boolean}) => number) =>
+          new Map(spawned.map((k) => [k, f(byDir.get(`d${k}`)!)]))
+        const failure = s.step(
+          {kind, c},
+          {
+            open: res.open,
+            accepted: res.accepted,
+            answered: res.answered,
+            running: res.running,
+            ending: res.ending ? 1 : 0,
+            concluded: res.concluded ? 1 : 0,
+          },
+          {
+            Live: cells((x) => (x.live ? 1 : 0)),
+            Run: cells((x) => (x.live && !x.finished ? 1 : 0)),
+            Pending: cells((x) => x.pending),
+            Listed: cells((x) => (x.listed ? 1 : 0)),
+            Reaps: cells((x) => (x.reaped ? 1 : 0)),
+          },
+        )
+        if (failure) return failure
+        if (res.listedLen !== spawned.filter((k) => byDir.get(`d${k}`)!.listed).length) return 'Hub.listed disagrees with the children'
+        if (res.concluded && res.listedLen !== 0) return 'concluded with a group still listed'
+        if (res.running === Core.CHILDREN_MAX) crowded++
+        if (res.children.some((x) => x.pending === Core.PENDING_MAX)) full++
+      }
+      return undefined
+    }
     const h = Hub.hub()
     const spawned: number[] = []
     let fresh = 0
@@ -300,11 +357,19 @@ function idHeld(): Agreement {
         const id = idValue(kind, length, variant)
         const value = Codec.jobj([...(id === undefined ? [] : ([['id', id]] as [string, Json][])), ['op', Codec.jstr('capabilities')]])
         const want = idFun().run({kind, length}) as {echoed: boolean; refused: boolean}
-        const echo = Core.id(value)
-        const echoed = id !== undefined && echo.t !== 'null' && echo === id
-        if (!echoed && echo.t !== 'null') return {checked, failure: `id ${JSON.stringify(id)} echoed as something else`}
-        const refused = !Core.request(value).ok
-        if (echoed !== want.echoed || refused !== want.refused) return {checked, failure: `${kind} id of ${length}: echoed ${echoed}, refused ${refused}`}
+        if (RUST_LAWS) {
+          const enc = Codec.encode(value)
+          if (!enc.ok) return {checked, failure: 'encode failed'}
+          const got = rustCall<{echo: unknown; reqOk: boolean}>({op: 'serve.idAndRequest', value: JSON.parse(enc.value)})
+          const echoed = id !== undefined && got.echo !== null
+          if (echoed !== want.echoed || !got.reqOk !== want.refused) return {checked, failure: `${kind} id of ${length}: echoed ${echoed}, refused ${!got.reqOk}`}
+        } else {
+          const echo = Core.id(value)
+          const echoed = id !== undefined && echo.t !== 'null' && echo === id
+          if (!echoed && echo.t !== 'null') return {checked, failure: `id ${JSON.stringify(id)} echoed as something else`}
+          const refused = !Core.request(value).ok
+          if (echoed !== want.echoed || refused !== want.refused) return {checked, failure: `${kind} id of ${length}: echoed ${echoed}, refused ${refused}`}
+        }
         checked++
       }
   return {checked, exhaustive: true}
@@ -331,7 +396,10 @@ function argvHeld(): Agreement {
       const argv = Array.from({length: count}, (_, i) => Codec.jstr(i === 0 && empty ? '' : 'x'))
       const value = Codec.jobj([['op', Codec.jstr('exec')], ['argv', Codec.jarr(argv)]])
       const want = argvFun().run({count, empty}) as {accepted: boolean}
-      if (Core.request(value).ok !== want.accepted) return {checked, failure: `argv of ${count} (empty first: ${empty})`}
+      const gotOk = RUST_LAWS
+        ? rustCall<{reqOk: boolean}>({op: 'serve.idAndRequest', value: {op: 'exec', argv: Array.from({length: count}, (_, i) => (i === 0 && empty ? '' : 'x'))}}).reqOk
+        : Core.request(value).ok
+      if (gotOk !== want.accepted) return {checked, failure: `argv of ${count} (empty first: ${empty})`}
       checked++
     }
   return {checked, exhaustive: true}
@@ -359,9 +427,13 @@ function cutHeld(): Agreement {
   for (const requested of values.filter((v) => v > 0))
     for (const remaining of values) {
       const want = cutFun().run({requested, remaining}) as {ms: number; expired: boolean; timeout: number}
-      const ms = Core.inner(requested, 30000, remaining)
-      const call = Core.timed(['x'], '', ms, false)
-      const got = {ms, expired: !call.ok, timeout: call.ok ? call.value.timeout : ms + G}
+      const got = RUST_LAWS
+        ? rustCall<{ms: number; expired: boolean; timeout: number}>({op: 'serve.innerTimed', requested, fallback: 30000, remaining})
+        : (() => {
+            const ms = Core.inner(requested, 30000, remaining)
+            const call = Core.timed(['x'], '', ms, false)
+            return {ms, expired: !call.ok, timeout: call.ok ? call.value.timeout : ms + G}
+          })()
       if (got.ms !== want.ms || got.expired !== want.expired || got.timeout !== want.timeout) return {checked, failure: `inner(${requested}, ${remaining}) = ${JSON.stringify(got)}`}
       checked++
     }
@@ -380,8 +452,13 @@ function controlHeld(): Agreement {
   let checked = 0
   for (const remaining of [0, 1, 1999, 2000, 2001, 14999, 15000, 15001, 3600000]) {
     const want = controlFun().run({remaining}) as {expired: boolean; timeout: number}
-    const call = Core.control(['x'], remaining, false)
-    if (call.ok === want.expired || (call.ok && call.value.timeout !== want.timeout)) return {checked, failure: `control(${remaining})`}
+    const call = RUST_LAWS
+      ? rustCall<{ok: boolean; timeout: number}>({op: 'serve.control', remaining})
+      : (() => {
+          const c = Core.control(['x'], remaining, false)
+          return {ok: c.ok, timeout: c.ok ? c.value.timeout : 0}
+        })()
+    if (call.ok === want.expired || (call.ok && call.timeout !== want.timeout)) return {checked, failure: `control(${remaining})`}
     checked++
   }
   return {checked, exhaustive: true}
@@ -401,7 +478,10 @@ function lifetimeHeld(): Agreement {
     for (const requested of [1, 300, 5000, 86400000])
       for (const left of [1, 299, 300, 50000, 86398000]) {
         const want = lifetimeFun().run({given, requested, left}) as {lifetime: number}
-        if (Core.childLifetime(given ? requested : null, left) !== want.lifetime) return {checked, failure: `childLifetime(${given ? requested : null}, ${left})`}
+        const got = RUST_LAWS
+          ? rustCall<{lifetime: number}>({op: 'serve.childLifetime', given, requested, left}).lifetime
+          : Core.childLifetime(given ? requested : null, left)
+        if (got !== want.lifetime) return {checked, failure: `childLifetime(${given ? requested : null}, ${left})`}
         checked++
       }
   return {checked, exhaustive: true}
