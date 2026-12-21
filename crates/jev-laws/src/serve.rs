@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gdp_wired::ir::{
     init_state, step_state, Cond, Env, Request, RuleBuilder, Sum, Term, when, E,
@@ -556,6 +556,18 @@ gdp_rule! {
     }
 }
 
+/// Wait for `counter` to move past `prev`; false if it has not after 10 seconds.
+fn moved_past(counter: &AtomicUsize, prev: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while counter.load(Ordering::SeqCst) == prev {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_micros(50));
+    }
+    true
+}
+
 fn jev_held() -> Agreement {
     let mut r = Rng::new(73);
     let mut checked = 0usize;
@@ -575,6 +587,9 @@ fn jev_held() -> Agreement {
         let started = Arc::new(AtomicUsize::new(0));
         let returned = Arc::new(AtomicUsize::new(0));
         let latest = Arc::new(AtomicUsize::new(0));
+        // Which arrival holds the client. The session's mutex may wake waiters in
+        // any order, so a return must release the holder, not the oldest arrival.
+        let holder = Arc::new(AtomicUsize::new(0));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let mut arrived = 0usize;
         let mut gates: Vec<mpsc::Sender<()>> = Vec::new();
@@ -601,6 +616,8 @@ fn jev_held() -> Agreement {
                 let s_a = Arc::clone(&started);
                 let r_a = Arc::clone(&returned);
                 let l_a = Arc::clone(&latest);
+                let who_a = Arc::clone(&holder);
+                let id = gates.len() - 1;
                 let e_a = Arc::clone(&error);
                 handles.push(thread::spawn(move || {
                     sess.use_client(move |mut c| {
@@ -612,6 +629,7 @@ fn jev_held() -> Agreement {
                             ));
                         }
                         let cur = h_a.fetch_add(1, Ordering::SeqCst) + 1;
+                        who_a.store(id, Ordering::SeqCst);
                         s_a.fetch_add(1, Ordering::SeqCst);
                         if cur > 1 {
                             *e_a.lock().unwrap() =
@@ -626,25 +644,25 @@ fn jev_held() -> Agreement {
                     });
                 }));
                 if was_idle {
-                    while started.load(Ordering::SeqCst) == prev_started {
-                        thread::sleep(Duration::from_micros(50));
+                    if !moved_past(&started, prev_started) {
+                        failure = Some("an evaluation never got the free client".to_string());
+                        break;
                     }
                 } else {
                     thread::sleep(Duration::from_micros(100));
                 }
-            } else if !gates.is_empty() {
+            } else if arrived > returned.load(Ordering::SeqCst) {
                 let prev_returned = returned.load(Ordering::SeqCst);
                 let expect_next = arrived > started.load(Ordering::SeqCst);
                 let prev_started = started.load(Ordering::SeqCst);
-                let tx = gates.remove(0);
-                let _ = tx.send(());
-                while returned.load(Ordering::SeqCst) == prev_returned {
-                    thread::sleep(Duration::from_micros(50));
+                let _ = gates[holder.load(Ordering::SeqCst)].send(());
+                if !moved_past(&returned, prev_returned) {
+                    failure = Some("the holder never returned the client".to_string());
+                    break;
                 }
-                if expect_next {
-                    while started.load(Ordering::SeqCst) == prev_started {
-                        thread::sleep(Duration::from_micros(50));
-                    }
+                if expect_next && !moved_past(&started, prev_started) {
+                    failure = Some("no waiting evaluation got the returned client".to_string());
+                    break;
                 }
             }
 
@@ -675,11 +693,12 @@ fn jev_held() -> Agreement {
         for tx in gates.drain(..) {
             let _ = tx.send(());
         }
-        for handle in handles.drain(..) {
-            let _ = handle.join();
-        }
+        // Report a failure without joining: a stuck evaluation would hang the join.
         if let Some(msg) = failure {
             return Agreement::fail(checked, msg);
+        }
+        for handle in handles.drain(..) {
+            let _ = handle.join();
         }
     }
     Agreement::ok(checked)
