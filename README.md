@@ -77,8 +77,8 @@ npx jev-fabric -- --version                    # or: npm install -g jev-fabric
 ```
 
 npm installs only the matching `jev-fabric-darwin`, `jev-fabric-linux-x64`,
-`jev-fabric-linux-arm64`, `jev-fabric-win32-x64` or `jev-fabric-win32-arm64`
-package. Hosts that embed jev-fabric call `require("jev-fabric").binaryPath()`
+`jev-fabric-linux-arm64`, `@monotykamary/jev-fabric-win32-x64` or
+`@monotykamary/jev-fabric-win32-arm64` package. Hosts that embed jev-fabric call `require("jev-fabric").binaryPath()`
 (or import `jev-fabric/locate`) and spawn the executable directly; the `serve`
 clients ship in the package too (`jev-fabric/client` exports the TypeScript
 `serve` client). Pi Fabric prefers your own compatible install and falls back to

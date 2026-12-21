@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.1
+
+- Scoped the Windows npm platform packages under `@monotykamary/jev-fabric-win32-x64` and `@monotykamary/jev-fabric-win32-arm64` with npm Trusted Publishing (OIDC) so all 6 npm packages publish cleanly alongside GitHub Releases.
+
 ## Changes in 0.11.0
 
 `jev-fabric` is now **100% native Rust**, built into a ~1.5–2.4 MB standalone executable with [Prism Forge](https://forge.prismsdk.dev/) and [`cargo-portable`](https://github.com/messense/cargo-portable). The ~90 MB Bun-compiled TypeScript runtime (`src/`) is gone.

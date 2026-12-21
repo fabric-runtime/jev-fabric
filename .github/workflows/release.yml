@@ -208,7 +208,11 @@ jobs:
           for pass in platform main; do
             for tarball in ./npm-out/*.tgz; do
               spec=$(tar -xzOf "$tarball" package/package.json | node -p 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); p.name+"@"+p.version')
-              case "$pass:${spec%@*}" in platform:jev-fabric|main:jev-fabric-*) continue ;; esac
+              case "$pass:${spec%@*}" in
+                platform:jev-fabric) continue ;;
+                main:jev-fabric) ;;
+                main:*) continue ;;
+              esac
               if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then echo "$spec already published"; continue; fi
               npm publish "$tarball" --access public --provenance
             done

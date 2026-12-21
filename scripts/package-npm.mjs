@@ -29,8 +29,8 @@ const platforms = [
   { archive: "darwin-universal", name: "jev-fabric-darwin", os: ["darwin"], cpu: ["arm64", "x64"], exe: "jev-fabric" },
   { archive: "linux-x64", name: "jev-fabric-linux-x64", os: ["linux"], cpu: ["x64"], exe: "jev-fabric" },
   { archive: "linux-arm64", name: "jev-fabric-linux-arm64", os: ["linux"], cpu: ["arm64"], exe: "jev-fabric" },
-  { archive: "win32-x64", name: "jev-fabric-win32-x64", os: ["win32"], cpu: ["x64"], exe: "jev-fabric.exe" },
-  { archive: "win32-arm64", name: "jev-fabric-win32-arm64", os: ["win32"], cpu: ["arm64"], exe: "jev-fabric.exe" },
+  { archive: "win32-x64", name: "@monotykamary/jev-fabric-win32-x64", os: ["win32"], cpu: ["x64"], exe: "jev-fabric.exe" },
+  { archive: "win32-arm64", name: "@monotykamary/jev-fabric-win32-arm64", os: ["win32"], cpu: ["arm64"], exe: "jev-fabric.exe" },
 ];
 
 const json = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);

@@ -10,8 +10,8 @@ const PLATFORM_PACKAGES = {
   "darwin-x64": "jev-fabric-darwin",
   "linux-x64": "jev-fabric-linux-x64",
   "linux-arm64": "jev-fabric-linux-arm64",
-  "win32-x64": "jev-fabric-win32-x64",
-  "win32-arm64": "jev-fabric-win32-arm64",
+  "win32-x64": "@monotykamary/jev-fabric-win32-x64",
+  "win32-arm64": "@monotykamary/jev-fabric-win32-arm64",
 };
 
 /** The platform package name for this host, or undefined if none is published. */
