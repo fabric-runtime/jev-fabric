@@ -26,6 +26,7 @@ fn print_out(s: &str) {
     let _ = io::stdout().write_all(s.as_bytes());
 }
 
+#[cfg(unix)]
 fn print_err(s: &str) {
     let _ = io::stderr().write_all(s.as_bytes());
 }

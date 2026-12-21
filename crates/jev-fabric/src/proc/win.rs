@@ -380,7 +380,6 @@ pub fn run_in(
                 let _ = child.kill();
             }
             let _ = child.wait();
-            exited = true;
             break;
         }
         let now = Instant::now();
@@ -393,7 +392,6 @@ pub fn run_in(
                 let _ = child.kill();
             }
             let _ = child.wait();
-            exited = true;
             break;
         }
 

@@ -5,13 +5,14 @@
 // Each laws/<area>.ts exports `entries: Entry[]`; this picks them all up.
 
 import {readdirSync} from 'node:fs'
+import {fileURLToPath} from 'node:url'
 import type {Entry, Row} from './kit.ts'
 import {run} from './kit.ts'
 
 const RUST_PORTED = new Set(['time.ts', 'store.ts', 'codec.ts'])
 
 export async function allRows(): Promise<Row[]> {
-  const dir = new URL('.', import.meta.url).pathname
+  const dir = fileURLToPath(new URL('.', import.meta.url))
   const rustOnly = process.env.JEV_LAWS_TARGET === 'rust'
   const files = readdirSync(dir)
     .filter((f) => f.endsWith('.ts') && !['kit.ts', 'run.ts', 'rust-oracle.ts'].includes(f))

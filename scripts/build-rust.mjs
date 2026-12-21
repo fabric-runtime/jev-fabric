@@ -83,24 +83,23 @@ function resolvePrismForge() {
 }
 
 function cargoPortableEnv(cargoExec, triple) {
-  const res = spawnSync(cargoExec, ["portable", "env", "--target", triple], {
-    cwd: root,
-    encoding: "utf8",
-  });
+  // Evaluate through POSIX sh so PATH/variable expansions and shell quoting
+  // emitted by `cargo portable env` resolve identically to interactive shells.
+  const res = spawnSync(
+    "sh",
+    ["-c", 'eval "$("$1" portable env --target "$2")" && env -0', "_", cargoExec, triple],
+    {
+      cwd: root,
+      encoding: "utf8",
+    },
+  );
   if (res.error || res.status !== 0) return undefined;
-  const env = { ...process.env };
-  for (const line of (res.stdout || "").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const stripped = trimmed.startsWith("export ") ? trimmed.slice(7) : trimmed;
-    const eq = stripped.indexOf("=");
+  const env = {};
+  for (const entry of (res.stdout || "").split("\0")) {
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
     if (eq <= 0) continue;
-    const key = stripped.slice(0, eq).trim();
-    let val = stripped.slice(eq + 1).trim();
-    if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith("\"") && val.endsWith("\""))) {
-      val = val.slice(1, -1);
-    }
-    env[key] = val;
+    env[entry.slice(0, eq)] = entry.slice(eq + 1);
   }
   return env;
 }
