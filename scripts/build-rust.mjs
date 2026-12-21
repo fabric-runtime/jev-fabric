@@ -2,18 +2,13 @@
 /**
  * Build the native Rust `jev-fabric` executable using Prism Forge (zero-LLVM
  * backend) + `cargo-portable` (cross-compilation + ABI audit), modeled on
- * `pi-fabric`'s proven build pipeline.
+ * `pi-fabric`'s proven build pipeline across all 6 targets:
+ * darwin/linux/win32 x arm64/x64.
  *
  * Usage:
- *   node scripts/build-rust.mjs --host-only
+ *   node scripts/build-rust.mjs --host-only --oracle
  *   node scripts/build-rust.mjs --all-targets --audit
- *   node scripts/build-rust.mjs --target linux-x64 --audit
- *
- * Toolchain priority:
- *   1. Cross-compilation: `cargo portable env --target <triple>` + `forge build --release`
- *      when Prism Forge supports the target, falling back cleanly to
- *      `cargo portable build --release`, then `cargo portable audit` when enabled.
- *   2. Host-only local dev: `forge build --release` (preferred) or `cargo build --release`.
+ *   node scripts/build-rust.mjs --target win32-x64 --audit
  */
 import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
@@ -24,10 +19,13 @@ import { parseArgs } from "node:util";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const ALL_TARGETS = [
-  { id: "darwin-arm64", triple: "aarch64-apple-darwin", forgeSupported: true },
-  { id: "darwin-x64", triple: "x86_64-apple-darwin", forgeSupported: true },
-  { id: "linux-x64", triple: "x86_64-unknown-linux-musl", forgeSupported: true },
-  { id: "linux-arm64", triple: "aarch64-unknown-linux-musl", forgeSupported: true },
+  { id: "darwin-arm64", triple: "aarch64-apple-darwin", ext: "", forgeSupported: true, rustflags: "" },
+  { id: "darwin-x64", triple: "x86_64-apple-darwin", ext: "", forgeSupported: true, rustflags: "" },
+  { id: "linux-x64", triple: "x86_64-unknown-linux-musl", ext: "", forgeSupported: true, rustflags: "" },
+  { id: "linux-arm64", triple: "aarch64-unknown-linux-musl", ext: "", forgeSupported: true, rustflags: "" },
+  // +crt-static links libunwind statically so Windows PE binaries import only built-in OS/UCRT DLLs.
+  { id: "win32-x64", triple: "x86_64-pc-windows-gnullvm", ext: ".exe", forgeSupported: false, rustflags: "-C target-feature=+crt-static" },
+  { id: "win32-arm64", triple: "aarch64-pc-windows-gnullvm", ext: ".exe", forgeSupported: false, rustflags: "-C target-feature=+crt-static" },
 ];
 
 const { values: options } = parseArgs({
@@ -38,7 +36,7 @@ const { values: options } = parseArgs({
     target: { type: "string", multiple: true },
     audit: { type: "boolean", default: false },
     "no-forge": { type: "boolean", default: false },
-    "oracle": { type: "boolean", default: false },
+    oracle: { type: "boolean", default: false },
   },
 });
 
@@ -47,14 +45,17 @@ mkdirSync(outdir, { recursive: true });
 
 function resolveExecutable(name) {
   const pathEnv = process.env.PATH || "";
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, name);
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) return candidate;
-    } catch {
-      // skip
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`);
+      try {
+        accessSync(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        // skip
+      }
     }
   }
   return undefined;
@@ -81,13 +82,6 @@ function resolvePrismForge() {
   return undefined;
 }
 
-function hostTarget() {
-  const osTag = process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : undefined;
-  const archTag = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : undefined;
-  if (!osTag || !archTag) return undefined;
-  return ALL_TARGETS.find((t) => t.id === `${osTag}-${archTag}`);
-}
-
 function cargoPortableEnv(cargoExec, triple) {
   const res = spawnSync(cargoExec, ["portable", "env", "--target", triple], {
     cwd: root,
@@ -111,6 +105,13 @@ function cargoPortableEnv(cargoExec, triple) {
   return env;
 }
 
+function copyArtifact(src, dst, isExe) {
+  copyFileSync(src, dst);
+  if (!isExe && process.platform !== "win32") {
+    chmodSync(dst, 0o755);
+  }
+}
+
 const cargoBin = resolveExecutable("cargo");
 if (!cargoBin) {
   console.error("cargo not found on PATH");
@@ -125,7 +126,9 @@ const cargoTargetDir = process.env.CARGO_TARGET_DIR || join(root, "target");
 const pkgArgs = options.oracle ? ["-p", "jev-fabric", "-p", "jev-oracle"] : ["-p", "jev-fabric"];
 
 if (options["host-only"] || (!options["all-targets"] && !(options.target && options.target.length > 0))) {
-  const builder = prismForge
+  const isWin = process.platform === "win32";
+  const hostExt = isWin ? ".exe" : "";
+  const builder = prismForge && !isWin
     ? { bin: prismForge.bin, label: prismForge.version }
     : { bin: cargoBin, label: rustcVersion || "cargo" };
 
@@ -139,19 +142,21 @@ if (options["host-only"] || (!options["all-targets"] && !(options.target && opti
     process.exit(res.status ?? 1);
   }
 
-  const builtBin = join(cargoTargetDir, "release", "jev-fabric");
-  const outBin = join(outdir, "jev-fabric");
-  copyFileSync(builtBin, outBin);
-  chmodSync(outBin, 0o755);
+  const builtBin = join(cargoTargetDir, "release", `jev-fabric${hostExt}`);
+  const outBin = join(outdir, `jev-fabric${hostExt}`);
+  copyArtifact(builtBin, outBin, isWin);
   const sizeKb = (statSync(outBin).size / 1024).toFixed(1);
   console.log(`jev-fabric ready (${builder.label}, host-only): ${outBin} (${sizeKb} KiB)`);
 
   if (options.oracle) {
-    const builtOracle = join(cargoTargetDir, "release", "jev-oracle");
-    const outOracle = join(outdir, "jev-oracle");
-    copyFileSync(builtOracle, outOracle);
-    chmodSync(outOracle, 0o755);
-    const libName = process.platform === "darwin" ? "libjev_oracle.dylib" : "libjev_oracle.so";
+    const builtOracle = join(cargoTargetDir, "release", `jev-oracle${hostExt}`);
+    const outOracle = join(outdir, `jev-oracle${hostExt}`);
+    copyArtifact(builtOracle, outOracle, isWin);
+    const libName = isWin
+      ? "jev_oracle.dll"
+      : process.platform === "darwin"
+        ? "libjev_oracle.dylib"
+        : "libjev_oracle.so";
     const builtLib = join(cargoTargetDir, "release", libName);
     const outLib = join(outdir, libName);
     copyFileSync(builtLib, outLib);
@@ -180,8 +185,8 @@ const summary = [];
 for (const target of requested) {
   const targetOutDir = join(outdir, target.id);
   mkdirSync(targetOutDir, { recursive: true });
-  const targetArtifact = join(cargoTargetDir, target.triple, "release", "jev-fabric");
-  const outBin = join(targetOutDir, "jev-fabric");
+  const targetArtifact = join(cargoTargetDir, target.triple, "release", `jev-fabric${target.ext}`);
+  const outBin = join(targetOutDir, `jev-fabric${target.ext}`);
 
   let usedBackend = "cargo-portable";
   let compiled = false;
@@ -208,12 +213,16 @@ for (const target of requested) {
   }
 
   if (!compiled) {
+    const env = { ...process.env, CARGO_TARGET_DIR: cargoTargetDir };
+    if (target.rustflags) {
+      env.RUSTFLAGS = env.RUSTFLAGS ? `${env.RUSTFLAGS} ${target.rustflags}` : target.rustflags;
+    }
     const res = spawnSync(
       cargoBin,
       ["portable", "build", "--release", "--target", target.triple, "-p", "jev-fabric"],
       {
         cwd: root,
-        env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
+        env,
         stdio: "inherit",
       },
     );
@@ -234,8 +243,7 @@ for (const target of requested) {
     }
   }
 
-  copyFileSync(targetArtifact, outBin);
-  chmodSync(outBin, 0o755);
+  copyArtifact(targetArtifact, outBin, Boolean(target.ext));
   summary.push(`${target.id} [${usedBackend}] (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`);
 }
 

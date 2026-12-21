@@ -6,6 +6,7 @@ use jev_core::codec;
 use jev_core::jobs::{self, Probe};
 use jev_core::report;
 use jev_core::result::{died, CoreResult, ErrInfo};
+#[cfg(unix)]
 use jev_core::text::trim_end;
 use jev_core::wire;
 
@@ -68,20 +69,30 @@ fn execute(argv: &[String], ms: u64, inherit_stdin: bool, cwd: &str) -> i32 {
 }
 
 fn update() -> i32 {
-    print_err(&format!("{}\n", cli::UPDATE_COMMAND));
-    let argv = vec![
-        "/bin/sh".to_string(),
-        "-c".to_string(),
-        cli::UPDATE_COMMAND.to_string(),
-    ];
-    match proc::run_in(&argv, "", cli::UPDATE_TIMEOUT, false, "") {
-        Err(e) => die(&e),
-        Ok(rep) => {
-            print_out(&rep.stdout);
-            if !rep.stderr.is_empty() {
-                print_err(&format!("{}\n", trim_end(&rep.stderr)));
+    #[cfg(windows)]
+    {
+        return die(&ErrInfo::new(
+            2,
+            "update via install.sh is Unix-only; download the Windows release archive or upgrade via npm",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        print_err(&format!("{}\n", cli::UPDATE_COMMAND));
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            cli::UPDATE_COMMAND.to_string(),
+        ];
+        match proc::run_in(&argv, "", cli::UPDATE_TIMEOUT, false, "") {
+            Err(e) => die(&e),
+            Ok(rep) => {
+                print_out(&rep.stdout);
+                if !rep.stderr.is_empty() {
+                    print_err(&format!("{}\n", trim_end(&rep.stderr)));
+                }
+                finish(rep.code)
             }
-            finish(rep.code)
         }
     }
 }

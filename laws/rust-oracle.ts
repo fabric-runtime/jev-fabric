@@ -19,16 +19,21 @@ const outLenBuf = new BigUint64Array(1)
 
 function lib(): OracleFns {
   if (loaded) return loaded
-  const ext = process.platform === 'darwin' ? 'dylib' : 'so'
+  const file =
+    process.platform === 'win32'
+      ? 'jev_oracle.dll'
+      : process.platform === 'darwin'
+        ? 'libjev_oracle.dylib'
+        : 'libjev_oracle.so'
   const candidates = [
     process.env.JEV_ORACLE_LIB,
-    resolve(import.meta.dir, `../build/rust/libjev_oracle.${ext}`),
-    resolve(import.meta.dir, `../target/release/libjev_oracle.${ext}`),
-    resolve(import.meta.dir, `../target/debug/libjev_oracle.${ext}`),
+    resolve(import.meta.dir, `../build/rust/${file}`),
+    resolve(import.meta.dir, `../target/release/${file}`),
+    resolve(import.meta.dir, `../target/debug/${file}`),
   ].filter((p): p is string => Boolean(p))
   const found = candidates.find((p) => existsSync(p))
   if (!found) {
-    throw new Error(`libjev_oracle.${ext} not found; run \`node scripts/build-rust.mjs --host-only --oracle\``)
+    throw new Error(`${file} not found; run \`node scripts/build-rust.mjs --host-only --oracle\``)
   }
   const {symbols} = dlopen(found, {
     jev_oracle_call: {args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.ptr},

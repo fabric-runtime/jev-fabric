@@ -36,6 +36,7 @@ pub fn platform_of(os: &str, arch: &str) -> String {
     let o = match os {
         "macos" | "darwin" => "darwin",
         "linux" => "linux",
+        "windows" | "win32" => "win32",
         _ => "unknown",
     };
     let c = match arch {
@@ -131,8 +132,25 @@ pub fn max_timeout(command: &str) -> u64 {
     }
 }
 
+pub fn is_absolute_cwd(path: &str) -> bool {
+    if path.starts_with('/') {
+        return true;
+    }
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        // Drive-letter absolute (C:\... or C:/...) or UNC/extended path (\\...)
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+            return true;
+        }
+        if b.len() >= 2 && b[0] == b'\\' && b[1] == b'\\' {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn cwd_checked(path: &str) -> CoreResult<String> {
-    if path.starts_with('/') && cp_length(path) <= CWD_MAX {
+    if is_absolute_cwd(path) && cp_length(path) <= CWD_MAX {
         Ok(path.to_string())
     } else {
         fail(2, "cwd must be an absolute path")

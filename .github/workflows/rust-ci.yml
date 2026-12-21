@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +19,8 @@ jobs:
           bun-version-file: package.json
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: Install Prism Forge (zero-LLVM Rust backend)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
             echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
@@ -26,7 +28,18 @@ jobs:
             echo "::warning::Prism Forge install skipped; using cargo directly"
           fi
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun run test:rust
+      - name: Test Rust workspace, native gdp-wired laws, and vertical slice
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+          bun run build:rust
+          JEV_LAWS_TARGET=rust bun run laws
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            JEV_FABRIC_BIN=build/rust/jev-fabric.exe bun test test/rust/windows.test.ts
+          else
+            JEV_FABRIC_BIN=build/rust/jev-fabric bun test test/conformance/exec.test.ts test/rust/vertical.test.ts
+          fi
 
   rust-cross:
     runs-on: ubuntu-latest
@@ -34,10 +47,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
       - uses: messense/setup-cargo-portable@main
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
           prepare: "true"
       - name: Install Prism Forge (zero-LLVM Rust backend)
         run: |
@@ -46,13 +59,13 @@ jobs:
           else
             echo "::warning::Prism Forge install skipped; using cargo-portable directly"
           fi
-      - name: Cross-compile and audit all Unix targets
+      - name: Cross-compile and audit all 6 targets (macOS, Linux musl, Windows)
         run: node scripts/build-rust.mjs --all-targets --audit
-      - name: Smoke-test Linux x64 static musl binary
+      - name: Smoke-test Linux x64 static musl binary and inspect all artifacts
         run: |
           set -eux
+          ls -lh build/rust/*/jev-fabric*
           bin=build/rust/linux-x64/jev-fabric
-          ls -lh build/rust/*/jev-fabric
           "$bin" -- --version
           "$bin" -- capabilities
           "$bin" -- exec /bin/echo ok | grep -q '"stdout":"ok\\u000a"'
