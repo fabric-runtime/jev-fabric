@@ -6,7 +6,7 @@
  * darwin/linux/win32 x arm64/x64.
  *
  * Usage:
- *   node scripts/build-rust.mjs --host-only --oracle
+ *   node scripts/build-rust.mjs --host-only
  *   node scripts/build-rust.mjs --all-targets --audit
  *   node scripts/build-rust.mjs --target win32-x64 --audit
  */
@@ -36,7 +36,6 @@ const { values: options } = parseArgs({
     target: { type: "string", multiple: true },
     audit: { type: "boolean", default: false },
     "no-forge": { type: "boolean", default: false },
-    oracle: { type: "boolean", default: false },
   },
 });
 
@@ -122,7 +121,7 @@ const cargoPortableVersion = cargoPortableBin ? commandVersion(cargoBin, ["porta
 const rustcVersion = commandVersion(resolveExecutable("rustc"), ["--version"]);
 const cargoTargetDir = process.env.CARGO_TARGET_DIR || join(root, "target");
 
-const pkgArgs = options.oracle ? ["-p", "jev-fabric", "-p", "jev-oracle"] : ["-p", "jev-fabric"];
+const pkgArgs = ["-p", "jev-fabric"];
 
 if (options["host-only"] || (!options["all-targets"] && !(options.target && options.target.length > 0))) {
   const isWin = process.platform === "win32";
@@ -146,21 +145,6 @@ if (options["host-only"] || (!options["all-targets"] && !(options.target && opti
   copyArtifact(builtBin, outBin, isWin);
   const sizeKb = (statSync(outBin).size / 1024).toFixed(1);
   console.log(`jev-fabric ready (${builder.label}, host-only): ${outBin} (${sizeKb} KiB)`);
-
-  if (options.oracle) {
-    const builtOracle = join(cargoTargetDir, "release", `jev-oracle${hostExt}`);
-    const outOracle = join(outdir, `jev-oracle${hostExt}`);
-    copyArtifact(builtOracle, outOracle, isWin);
-    const libName = isWin
-      ? "jev_oracle.dll"
-      : process.platform === "darwin"
-        ? "libjev_oracle.dylib"
-        : "libjev_oracle.so";
-    const builtLib = join(cargoTargetDir, "release", libName);
-    const outLib = join(outdir, libName);
-    copyFileSync(builtLib, outLib);
-    console.log(`jev-oracle ready: ${outOracle}, ${outLib}`);
-  }
   process.exit(0);
 }
 

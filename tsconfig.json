@@ -1,6 +1,7 @@
 {
-  // TypeScript sources: native gdp-wired laws, conformance tests, scripts, and
-  // the TypeScript `serve` client. The runtime binary itself is 100% native Rust.
+  // TypeScript sources: conformance tests, scripts, the TypeScript `serve`
+  // client, and examples. Both the runtime binary and all formal gdp-wired
+  // laws are 100% native Rust (`crates/jev-core`, `crates/jev-fabric`, `crates/jev-laws`).
   "compilerOptions": {
     "target": "ES2023",
     "module": "Preserve",
@@ -14,11 +15,11 @@
     "skipLibCheck": true
   },
   "include": [
-    "laws/**/*.ts",
     "test/**/*.ts",
     "scripts/**/*.ts",
     "clients/typescript/**/*.ts",
     "examples/clients/**/*.ts",
-    "examples/browser/**/*.ts"
+    "examples/browser/**/*.ts",
+    "examples/native/**/*.ts"
   ]
 }

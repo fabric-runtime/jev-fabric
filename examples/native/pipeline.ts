@@ -1,6 +1,11 @@
 // A literal argv, one owned process group, one bounded receipt.
-// jev-fabric -- run examples/native/pipeline.ts
-import {exec, receipt} from 'jev-fabric'
+// bun examples/native/pipeline.ts
+import { Fabric } from '../../clients/typescript/jev-fabric.ts'
 
-const result = await exec(['/bin/sh', '-c', "cat <<'TEXT' | tr a-z A-Z\nhello jev-fabric\nTEXT"])
-console.log(receipt(result))
+const fabric = await Fabric.open()
+try {
+  const result = await fabric.exec(['/bin/sh', '-c', "cat <<'TEXT' | tr a-z A-Z\nhello jev-fabric\nTEXT"])
+  console.log(JSON.stringify(result))
+} finally {
+  await fabric.close()
+}

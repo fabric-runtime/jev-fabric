@@ -7,8 +7,6 @@
       "devDependencies": {
         "@types/bun": "1.4.5",
         "@types/node": "^24.0.0",
-        "gdp-wired": "0.72.2",
-        "gdp-wired-cli": "0.72.2",
         "typescript": "^6.0.0",
       },
     },
@@ -20,14 +18,8 @@
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
 
-    "gdp-wired": ["gdp-wired@0.72.2", "", { "peerDependencies": { "@gdp-ts/core": ">=0.1.0", "typescript": ">=5.0.0" }, "optionalPeers": ["@gdp-ts/core", "typescript"], "bin": { "gdp-wired": "dist/core/cli.js", "gdp-wired-check": "dist/interchange/cli.js", "gdp-wired-polyregular": "dist/research/polyregular/source-cli.js", "gdp-wired-agent-consult": "dist/core/agent-consult/cli.js" } }, "sha512-FhJv1CJNQ8AERkeXMtGv+I4l97cHWtu74IYDMdbnGfqapmhdemGGE4U4ZSdT7SJbeRrq7pq+yw8hNERESc4GVw=="],
-
-    "gdp-wired-cli": ["gdp-wired-cli@0.72.2", "", { "dependencies": { "gdp-wired": "0.72.2", "typescript": "^5.9.0" }, "bin": { "gdp-wired-cli": "bin.js" } }, "sha512-xD5TVCTTe4Opc2+c8iKuVZ6hJDzyfe/l255GvE7PaoUaRBz7ISg5/5oYXlfnphcu3SC1JjXfah/nK0Nwy5sJXg=="],
-
     "typescript": ["typescript@6.0.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw=="],
 
     "undici-types": ["undici-types@7.18.2", "", {}, "sha512-AsuCzffGHJybSaRrmr5eHr81mwJU3kjw6M+uprWvCXiNeN9SOGwQ3Jn8jb8m3Z6izVgknn1R0FTCEAP2QrLY/w=="],
-
-    "gdp-wired-cli/typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
   }
 }

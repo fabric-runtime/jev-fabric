@@ -41,9 +41,10 @@ particular agent harness.
 
 Each concern splits cleanly into a `#![no_std]` + `alloc` pure policy crate
 (`crates/jev-core`, zero external dependencies) and an IO driver crate
-(`crates/jev-fabric`), plus a dev-only C-ABI bridge (`crates/jev-oracle`) used
-by `bun run laws` so every [gdp-wired](https://github.com/monotykamary/gdp-wired)
-law holds step-for-step against the compiled Rust code.
+(`crates/jev-fabric`), verified directly in-process by a dev-only native Rust
+formal-proof crate (`crates/jev-laws`) using
+[gdp-wired](https://github.com/monotykamary/gdp-wired)'s Rust SDK (`gdp_rule!`,
+`gdp_fun!`, `#[derive(GdpChoice)]`).
 
 | Concern | Pure policy (`crates/jev-core`) | Driver (`crates/jev-fabric`) |
 | --- | --- | --- |
@@ -61,10 +62,12 @@ law holds step-for-step against the compiled Rust code.
 Because `crates/jev-core` is `#![no_std]` with zero dependencies, the Rust
 compiler enforces purity structurally: policy code cannot perform IO, read
 clocks, touch the filesystem, or spawn threads.
-`bun run laws` proves the pure rules with
-[gdp-wired](https://github.com/monotykamary/gdp-wired), refutes broken variants,
-and checks every rule against `crates/jev-core` and `crates/jev-fabric` via
-`libjev_oracle`; see [laws](laws.md) for what is and isn't proven.
+`cargo run --release -p jev-laws` (also `bun run laws`) proves all 303 pure
+policy laws natively in Rust with
+[gdp-wired](https://github.com/monotykamary/gdp-wired) (`gdp-wired-solver` +
+zero-solver-trust `gdp-wired-kernel`), refutes broken variants, and checks
+every rule directly in-process against `crates/jev-core` and `crates/jev-fabric`;
+see [laws](laws.md) for what is and isn't proven.
 
 ## Execution
 

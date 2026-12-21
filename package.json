@@ -35,24 +35,23 @@
     "static"
   ],
   "scripts": {
-    "build": "node scripts/build-rust.mjs --host-only --oracle",
-    "build:rust": "node scripts/build-rust.mjs --host-only --oracle",
+    "build": "node scripts/build-rust.mjs --host-only",
+    "build:rust": "node scripts/build-rust.mjs --host-only",
     "build:all": "node scripts/build-rust.mjs --all-targets --audit",
     "build:release": "sh scripts/build-release.sh",
     "typecheck": "tsc -p tsconfig.json",
-    "test:unit": "cargo test --workspace",
-    "laws": "bun run build && bun run laws/run.ts",
-    "laws:rust": "bun run laws",
-    "laws:doc": "bun scripts/laws-doc.ts",
+    "test:unit": "cargo test -p jev-core -p jev-fabric",
+    "laws": "cargo run --release -p jev-laws",
+    "laws:rust": "cargo run --release -p jev-laws",
+    "laws:doc": "cargo run --release -p jev-laws -- --doc",
+    "laws:doc:check": "cargo run --release -p jev-laws -- --doc-check",
     "test:conformance": "bun run build && JEV_FABRIC_BIN=${JEV_FABRIC_BIN:-build/rust/jev-fabric} bun test test/conformance test/rust/vertical.test.ts",
     "test:rust": "bun run test:unit && bun run laws && bun run test:conformance",
-    "test": "bun run typecheck && bun run test:unit && bun run laws && bun scripts/laws-doc.ts --check && bun run test:conformance"
+    "test": "bun run typecheck && bun run test:unit && bun run laws && bun run laws:doc:check && bun run test:conformance"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
     "@types/node": "^24.0.0",
-    "gdp-wired": "0.72.2",
-    "gdp-wired-cli": "0.72.2",
     "typescript": "^6.0.0"
   },
   "repository": {

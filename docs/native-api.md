@@ -357,8 +357,8 @@ gateway fallback options can bill multiple stages.
 
 ## Pure policy modules
 
-Re-exported namespaces. None of them does IO; they are the code the CLI runs
-and `laws/` proves:
+`crates/jev-core` (`#![no_std]`) holds the pure policy modules that the CLI
+runs and `crates/jev-laws` proves natively with `gdp-wired`:
 
 | Namespace | Holds |
 | --- | --- |
@@ -412,8 +412,8 @@ refused by every verb that touches the store with exit code 22 (for example
 `storage home uses store format 2; this jev-fabric supports store format 1`),
 and is never rewritten. Within a store version, changes are additive: readers
 ignore unknown fields. The marker is not a job: `list` never shows it and it
-does not count toward the directory cap. `src/store/core.ts` holds the decision
-and `laws/store.ts` its laws. Stores written by 0.8.1 are read and controlled
+does not count toward the directory cap. `crates/jev-core/src/store.rs` holds the decision and `crates/jev-laws/src/store.rs`
+its native `gdp-wired` laws. Stores written by 0.8.1 are read and controlled
 by this release, and jobs started by either binary are listed and stopped by the other.
 
 ### Job records
