@@ -1,9 +1,14 @@
 //! Oracle exposing Rust `jev-core` (and `jev-fabric::store`) for native
 //! `gdp-wired` law checks (`laws/*.ts`) via both C FFI (`cdylib`) and stdio.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use jev_core::codec::{self, field, Json};
+use jev_core::decision::{config as decision_config, decision_core, profiles as decision_profiles};
 use jev_core::jev_client::{self, Client as JevClient, EvalStep, Settings as JevSettings};
 use jev_core::jev_core as jev_policy;
 use jev_core::jev_http;
@@ -17,12 +22,60 @@ use jev_core::store as store_core;
 use jev_core::time as time_core;
 use jev_core::wire;
 
+struct JevSessionHarness {
+    session: Arc<jev_fabric::jev::JevSession>,
+    holding: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+    returned: Arc<AtomicUsize>,
+    latest: Arc<AtomicUsize>,
+    error: Arc<Mutex<Option<String>>>,
+    arrived: usize,
+    gates: Vec<mpsc::Sender<()>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl JevSessionHarness {
+    fn new() -> Self {
+        let client = JevClient {
+            settings: JevSettings {
+                endpoint: String::new(),
+                model: String::new(),
+                command: String::new(),
+                timeout: 1000,
+            },
+            budget: jev_policy::budget(0, 0),
+            key: "0".to_string(),
+        };
+        Self {
+            session: Arc::new(jev_fabric::jev::JevSession::new(client)),
+            holding: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(AtomicUsize::new(0)),
+            returned: Arc::new(AtomicUsize::new(0)),
+            latest: Arc::new(AtomicUsize::new(0)),
+            error: Arc::new(Mutex::new(None)),
+            arrived: 0,
+            gates: Vec::new(),
+            handles: Vec::new(),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        for tx in self.gates.drain(..) {
+            let _ = tx.send(());
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 struct OracleState {
     channel: monitor_core::Channel,
     frame: monitor_core::Frame,
     model: monitor_core::Model,
     ring: jobs_core::Ring,
     hub: serve_core::Hub,
+    jev_session: Option<JevSessionHarness>,
 }
 
 fn oracle_state() -> &'static Mutex<OracleState> {
@@ -34,6 +87,7 @@ fn oracle_state() -> &'static Mutex<OracleState> {
             model: monitor_core::Model::default(),
             ring: jobs_core::Ring::empty(),
             hub: serve_core::Hub::new(),
+            jev_session: None,
         })
     })
 }
@@ -965,6 +1019,228 @@ fn handle(req: &Json) -> String {
             let stdout = str_field(req, "stdout").as_bytes().to_vec();
             let ok = jev_http::captured(Ok((code, flags, stdout))).is_ok();
             format!("{{\"ok\":{}}}", boolean(ok))
+        }
+        "serve.jevReset" => {
+            let mut st = oracle_state().lock().unwrap();
+            if let Some(mut old) = st.jev_session.take() {
+                old.cleanup();
+            }
+            st.jev_session = Some(JevSessionHarness::new());
+            "{\"ok\":true}".to_string()
+        }
+        "serve.jevCleanup" => {
+            let mut st = oracle_state().lock().unwrap();
+            if let Some(mut old) = st.jev_session.take() {
+                old.cleanup();
+            }
+            "{\"ok\":true}".to_string()
+        }
+        "serve.jevStep" => {
+            let kind = str_field(req, "kind");
+            let mut st = oracle_state().lock().unwrap();
+            let h = st.jev_session.get_or_insert_with(JevSessionHarness::new);
+            if kind == "arrive" {
+                let was_idle = h.holding.load(Ordering::SeqCst) == 0 && h.arrived == h.started.load(Ordering::SeqCst);
+                let prev_started = h.started.load(Ordering::SeqCst);
+                h.arrived += 1;
+                let (tx, rx) = mpsc::channel::<()>();
+                h.gates.push(tx);
+                let sess = Arc::clone(&h.session);
+                let holding = Arc::clone(&h.holding);
+                let started = Arc::clone(&h.started);
+                let returned = Arc::clone(&h.returned);
+                let latest = Arc::clone(&h.latest);
+                let error = Arc::clone(&h.error);
+                let handle = thread::spawn(move || {
+                    sess.use_client(move |mut c| {
+                        let expected = latest.load(Ordering::SeqCst).to_string();
+                        if c.key != expected {
+                            *error.lock().unwrap() = Some(format!(
+                                "an evaluation got client {}, not the latest {}",
+                                c.key, expected
+                            ));
+                        }
+                        let cur = holding.fetch_add(1, Ordering::SeqCst) + 1;
+                        started.fetch_add(1, Ordering::SeqCst);
+                        if cur > 1 {
+                            *error.lock().unwrap() =
+                                Some("two evaluations held the client at once".to_string());
+                        }
+                        let _ = rx.recv();
+                        holding.fetch_sub(1, Ordering::SeqCst);
+                        let next_ver = latest.fetch_add(1, Ordering::SeqCst) + 1;
+                        c.key = next_ver.to_string();
+                        returned.fetch_add(1, Ordering::SeqCst);
+                        (c, ())
+                    });
+                });
+                h.handles.push(handle);
+                if was_idle {
+                    while h.started.load(Ordering::SeqCst) == prev_started {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                } else {
+                    // Let queued thread reach the mutex.
+                    thread::sleep(Duration::from_micros(100));
+                }
+            } else if !h.gates.is_empty() {
+                let prev_returned = h.returned.load(Ordering::SeqCst);
+                let expect_next_start = h.arrived > h.started.load(Ordering::SeqCst);
+                let prev_started = h.started.load(Ordering::SeqCst);
+                let tx = h.gates.remove(0);
+                let _ = tx.send(());
+                while h.returned.load(Ordering::SeqCst) == prev_returned {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                if expect_next_start {
+                    while h.started.load(Ordering::SeqCst) == prev_started {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                }
+            }
+            let holding = h.holding.load(Ordering::SeqCst);
+            let started = h.started.load(Ordering::SeqCst);
+            let returned = h.returned.load(Ordering::SeqCst);
+            let err = h.error.lock().unwrap().clone().unwrap_or_default();
+            format!(
+                "{{\"holding\":{},\"waiting\":{},\"arrived\":{},\"returned\":{},\"error\":{}}}",
+                holding,
+                h.arrived.saturating_sub(started),
+                h.arrived,
+                returned,
+                quote(&err)
+            )
+        }
+        "decision.chooseProfile" => {
+            let explicit = str_field(req, "explicit");
+            let has_provider = bool_field(req, "provider");
+            let ambient = str_field(req, "ambient");
+            let dflt = str_field(req, "dflt");
+            let prov = if has_provider {
+                Some(Json::Str("openai".to_string()))
+            } else {
+                None
+            };
+            let got = decision_profiles::choose_profile(explicit, prov.as_ref(), ambient, dflt);
+            format!("{{\"profile\":{}}}", quote(got))
+        }
+        "decision.applyDocument" => {
+            let Some(request_val) = field(req, "request") else {
+                return "{\"ok\":false}".to_string();
+            };
+            let entries = match field(req, "profiles") {
+                Some(Json::Obj(fields)) => fields.clone(),
+                _ => Vec::new(),
+            };
+            let doc = decision_profiles::Document {
+                profiles: entries,
+                default: str_field(req, "default").to_string(),
+            };
+            let ambient = str_field(req, "ambient");
+            match decision_profiles::apply_document(request_val, &doc, ambient) {
+                Ok(sel) => {
+                    let req_json = codec::encode(&sel.request).unwrap_or_else(|_| "null".to_string());
+                    format!(
+                        "{{\"ok\":true,\"profile\":{},\"request\":{}}}",
+                        quote(&sel.profile),
+                        req_json
+                    )
+                }
+                Err(e) => format!("{{\"ok\":false,\"message\":{}}}", quote(&e.message)),
+            }
+        }
+        "decision.merge" => {
+            let (Some(base), Some(over)) = (field(req, "base"), field(req, "over")) else {
+                return "{\"ok\":false}".to_string();
+            };
+            match decision_profiles::merge(base, over) {
+                Ok(val) => {
+                    let encoded = codec::encode(&val).unwrap_or_else(|_| "null".to_string());
+                    let keys: Vec<String> = match &val {
+                        Json::Obj(fs) => fs.iter().map(|(k, _)| quote(k)).collect(),
+                        _ => Vec::new(),
+                    };
+                    format!("{{\"ok\":true,\"value\":{},\"keys\":[{}]}}", encoded, keys.join(","))
+                }
+                Err(e) => format!("{{\"ok\":false,\"message\":{}}}", quote(&e.message)),
+            }
+        }
+        "decision.configureExplicit" => {
+            let Some(request_val) = field(req, "request") else {
+                return "{\"ok\":false}".to_string();
+            };
+            let provider = str_field(req, "provider");
+            let settings = match decision_config::preset(provider) {
+                Ok(s) => s,
+                Err(e) => {
+                    return format!(
+                        "{{\"ok\":false,\"code\":{},\"message\":{}}}",
+                        e.code,
+                        quote(&e.message)
+                    )
+                }
+            };
+            let model_env = str_field(req, "modelEnv");
+            let endpoint_env = str_field(req, "endpointEnv");
+            let account = str_field(req, "account");
+            let explicit = if bool_field(req, "explicit") {
+                field(request_val, "provider")
+            } else {
+                None
+            };
+            match decision_config::configure_explicit(
+                request_val,
+                &settings,
+                model_env,
+                endpoint_env,
+                account,
+                explicit,
+            ) {
+                Ok(s) => format!(
+                    "{{\"ok\":true,\"provider\":{},\"api\":{},\"endpoint\":{},\"model\":{},\"keyEnv\":{},\"auth\":{},\"allowLocal\":{}}}",
+                    quote(&s.provider),
+                    quote(&s.api),
+                    quote(&s.endpoint),
+                    quote(&s.model),
+                    quote(&s.key_env),
+                    quote(&s.auth),
+                    boolean(s.allow_local)
+                ),
+                Err(e) => format!(
+                    "{{\"ok\":false,\"code\":{},\"message\":{}}}",
+                    e.code,
+                    quote(&e.message)
+                ),
+            }
+        }
+        "decision.canonical" => {
+            let p = str_field(req, "p");
+            format!("{{\"c\":{}}}", quote(decision_config::canonical(p)))
+        }
+        "decision.account" => {
+            let b = jev_policy::Budget {
+                remaining: u64_field(req, "remaining").unwrap_or(0),
+                evaluations: u64_field(req, "evaluations").unwrap_or(0),
+                tokens: u64_field(req, "tokens").unwrap_or(0),
+                limit: u64_field(req, "limit").unwrap_or(0),
+            };
+            let u = match str_field(req, "usage") {
+                "known" => decision_core::Usage::Known {
+                    input: u64_field(req, "input").unwrap_or(0),
+                    output: u64_field(req, "output").unwrap_or(0),
+                },
+                "unknown" => decision_core::Usage::Unknown,
+                _ => decision_core::Usage::Invalid,
+            };
+            let (next, reason) = decision_core::account(b, u);
+            format!(
+                "{{\"remaining\":{},\"evaluations\":{},\"tokens\":{},\"limit\":{},\"reason\":{}}}",
+                next.remaining,
+                next.evaluations,
+                next.tokens,
+                next.limit,
+                quote(reason)
+            )
         }
         _ => format!("{{\"ok\":false,\"message\":{}}}", quote("unknown op")),
     }

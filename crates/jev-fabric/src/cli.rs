@@ -144,6 +144,51 @@ fn dispatch(args: &[String]) -> i32 {
             Err(e) => die(&e),
         };
     }
+    if verb == "decide" && n == 5 {
+        return match crate::decision::cli::decide_flags_file(&args[1], &args[2], &args[3], &args[4]) {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
+    }
+    if verb == "decide" && (n == 3 || n == 4) {
+        return match crate::decision::cli::decide_file(&args[1], &args[2], args.get(3).map(String::as_str)) {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
+    }
+    if verb == "resolve-decision" && n == 5 {
+        return match crate::decision::cli::resolve_decision_file(&args[2], &args[4]) {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
+    }
+    if verb == "validate-decision" && n == 2 {
+        return match crate::decision::cli::validate_decision_file(&args[1]) {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
+    }
+    if verb == "decision-providers" && n == 1 {
+        return match crate::decision::cli::decision_providers() {
+            Ok(out) => {
+                print_out(&format!("{}\n", out));
+                0
+            }
+            Err(e) => die(&e),
+        };
+    }
     if verb == "watch" {
         return run_lines(|out| monitor::command(args, out, None));
     }

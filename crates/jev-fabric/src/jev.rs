@@ -424,6 +424,35 @@ impl JevSession {
             (next, encoded)
         })
     }
+
+    pub fn evaluate_decision_encoded(
+        &self,
+        scope_remaining: u64,
+        request_json: &str,
+        credential: &str,
+        cap: u64,
+    ) -> CoreResult<String> {
+        self.use_client(|client| {
+            #[cfg(feature = "http")]
+            let res = crate::decision::decision::evaluate_for(
+                scope_remaining,
+                client,
+                request_json,
+                credential,
+                cap,
+                self.http.as_ref(),
+            );
+            #[cfg(not(feature = "http"))]
+            let res = crate::decision::decision::evaluate_for(
+                scope_remaining,
+                client,
+                request_json,
+                credential,
+                cap,
+            );
+            crate::decision::decision::encoded(res)
+        })
+    }
 }
 
 // ---- CLI entry points (`src/jev/cli.ts`) ------------------------------------

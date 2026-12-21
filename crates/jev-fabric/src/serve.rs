@@ -637,11 +637,38 @@ impl Session {
                     )
                 });
             }
-            Op::Decide { .. }
-            | Op::ValidateDecision { .. }
-            | Op::DecisionProviders
-            | Op::ResolveDecision { .. } => {
-                self.refuse(id, 2, "decision operations are being ported in the next milestone");
+            Op::Decide {
+                request,
+                timeout,
+                credential,
+            } => {
+                let sess = Arc::clone(self);
+                self.spawn_task(id, move || {
+                    if sess.remaining() <= core::GRACE {
+                        return core::expired();
+                    }
+                    let cap = timeout.unwrap_or(core::MAX_TIMEOUT);
+                    let text = jev_core::codec::encode_with_limit(&request, core::LINE_MAX)?;
+                    sess.jev.evaluate_decision_encoded(
+                        sess.scope_remaining(),
+                        &text,
+                        &credential,
+                        cap,
+                    )
+                });
+            }
+            Op::ValidateDecision { request } => {
+                self.reply(id, core::validated_decision(&request));
+            }
+            Op::DecisionProviders => {
+                self.reply(id, jev_core::codec::encode(&jev_core::decision::config::providers()));
+            }
+            Op::ResolveDecision { request } => {
+                let res = match jev_core::codec::encode_with_limit(&request, core::LINE_MAX) {
+                    Ok(text) => crate::decision::targets::offline(&text),
+                    Err(e) => Err(e),
+                };
+                self.reply(id, res);
             }
             other => {
                 let sess = Arc::clone(self);

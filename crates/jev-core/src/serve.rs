@@ -891,6 +891,11 @@ pub fn validated(req: &Json) -> CoreResult<String> {
     codec::encode(req)
 }
 
+pub fn validated_decision(req: &Json) -> CoreResult<String> {
+    let checked = crate::decision::wire::validate_request(req)?;
+    codec::encode_with_limit(&checked, LINE_MAX)
+}
+
 fn encoded_id(value: &Json) -> String {
     codec::encode(value).unwrap_or_else(|_| "null".to_string())
 }

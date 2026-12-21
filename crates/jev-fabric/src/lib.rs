@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod decision;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod jev;

@@ -277,6 +277,30 @@ async function jevHeldRun(): Promise<Agreement> {
   const g = jevR.compiled()
   const r = rand(73)
   let checked = 0
+  if (RUST_LAWS) {
+    for (let t = 0; t < 30; t++) {
+      rustCall({op: 'serve.jevReset'})
+      let failure: string | undefined
+      const ps = jevR.encodeParams({})
+      let st = g.init(ps)
+      const trace: string[] = []
+      for (let i = 0; i < 40 && !failure; i++) {
+        const kind = r(2) === 0 ? 'arrive' : 'return'
+        trace.push(kind)
+        const real = rustCall<{holding: number; waiting: number; arrived: number; returned: number; error: string}>({op: 'serve.jevStep', kind})
+        if (real.error) failure = real.error
+        st = g.step(ps, st, jevR.encodeInput({kind}))
+        checked++
+        const want = jevR.decode(st) as Record<string, number>
+        for (const k of ['holding', 'waiting', 'arrived', 'returned'] as const) {
+          if (want[k] !== real[k]) failure ??= `${k} is ${want[k]} in the rule, ${real[k]} in Rust JevSession, after ${trace.join(',')}`
+        }
+      }
+      rustCall({op: 'serve.jevCleanup'})
+      if (failure) return {checked, failure}
+    }
+    return {checked}
+  }
   for (let t = 0; t < 150; t++) {
     let version = 0
     const session = new JevSession({version} as unknown as Client)

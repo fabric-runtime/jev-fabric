@@ -459,6 +459,16 @@ pub fn parse(raw_args: &[String]) -> CoreResult<Plan> {
             "run has been removed in the native Rust binary; use clients/typescript/jev-fabric.ts with `jev-fabric -- serve`",
         );
     }
+    if command == "decide" || command == "resolve-decision" {
+        let d = crate::decision::cli_core::parse(rest, command == "resolve-decision")?;
+        return Ok(Plan::Timed {
+            command: command.to_string(),
+            args: vec![d.path, d.tokens, d.overrides],
+            timeout: d.timeout,
+            input: false,
+            launch: Launch::default(),
+        });
+    }
     if !accepts_timeout(command) {
         return Ok(Plan::Pass {
             args: args.to_vec(),

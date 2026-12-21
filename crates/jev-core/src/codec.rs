@@ -950,6 +950,20 @@ pub fn read_profile(text: &str, bytes: usize, work: u32) -> CoreResult<Json> {
     Ok(value)
 }
 
+pub fn validate_profile(value: &Json, bytes: usize, work: u32) -> CoreResult<()> {
+    profile_valid(bytes, work)?;
+    valid(work, value, bytes, (work.wrapping_mul(32)) as usize)
+}
+
+pub fn encode_profile(value: &Json, bytes: usize, work: u32) -> CoreResult<String> {
+    profile_valid(bytes, work)?;
+    valid(work, value, bytes, (work.wrapping_mul(32)) as usize)?;
+    let fuel = work.saturating_mul(4).max(131_072);
+    let text = write_with_fuel(fuel, value)?;
+    scan_profile(&text, bytes, work, "JSON byte limit")?;
+    Ok(text)
+}
+
 // ---- Strict UTF-8 -----------------------------------------------------------
 
 fn utf8(mut fuel: usize, bytes: &[u8], error: &str) -> CoreResult<String> {
