@@ -508,6 +508,70 @@ pub enum DefaultLimit {
     Work,
 }
 
+pub fn launch_mode(l: &Launch) -> &'static str {
+    if l.pipe { "pipe" } else { "batch" }
+}
+
+/// Canonical argument list handed to the dispatcher once the timer is chosen.
+pub fn canonical(
+    command: &str,
+    args: &[String],
+    ms: u64,
+    input: bool,
+    l: &Launch,
+) -> Vec<String> {
+    let t = format!("{}", ms);
+    match command {
+        "exec" => {
+            let mut out = vec!["exec".to_string(), t];
+            if input {
+                out.push("--stdin".to_string());
+            }
+            out.extend(args.iter().cloned());
+            out
+        }
+        "start" => {
+            let mut out = vec![
+                "__start".to_string(),
+                t,
+                l.label.clone(),
+                l.cwd.clone(),
+                launch_mode(l).to_string(),
+            ];
+            out.extend(args.iter().cloned());
+            out
+        }
+        "wait" => {
+            if let Some(first) = args.first() {
+                vec!["wait".to_string(), first.clone(), t]
+            } else {
+                vec!["wait".to_string()]
+            }
+        }
+        "watch" => {
+            if let Some(first) = args.first() {
+                let mut out = vec!["watch".to_string(), first.clone(), t];
+                out.extend(args[1..].iter().cloned());
+                out
+            } else {
+                vec!["watch".to_string()]
+            }
+        }
+        "events" => {
+            if args.len() >= 2 {
+                vec!["events".to_string(), args[0].clone(), args[1].clone(), t]
+            } else {
+                vec!["events".to_string()]
+            }
+        }
+        _ => {
+            let mut out = vec![command.to_string(), t];
+            out.extend(args.iter().cloned());
+            out
+        }
+    }
+}
+
 pub fn default_timeout(command: &str) -> DefaultLimit {
     match command {
         "jev" | "decide" => DefaultLimit::Jev,

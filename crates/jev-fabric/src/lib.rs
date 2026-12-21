@@ -1,7 +1,10 @@
 pub mod cli;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod jobs;
+pub mod monitor;
 pub mod proc;
+pub mod spool;
 pub mod store;
 #[cfg(unix)]
 pub mod sys;

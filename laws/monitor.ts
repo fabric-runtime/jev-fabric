@@ -15,6 +15,7 @@ import * as JevCore from '../src/jev/core.ts'
 import * as M from '../src/monitor/core.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {mapsHold, rand} from './kit.ts'
+import {RUST_LAWS, rustCall} from './rust-oracle.ts'
 
 // ---------------------------------------------------------------------------
 // The stop decision (M.decide): `finished` is job.finished seen, `receipt` a
@@ -47,6 +48,18 @@ const stopLaws = (f: ReturnType<typeof stopFun>) => [
 const stopHeld = () =>
   stopFun().compare(
     ({finished, receipt, lines, elapsed, duration}) => {
+      if (RUST_LAWS) {
+        const d = rustCall<{d: string; reason: string; terminal: boolean}>({
+          op: 'monitor.decide',
+          finished,
+          receipt: receipt ? '{"state":"exited"}' : '',
+          lines,
+          elapsed,
+          duration,
+        })
+        const reason = d.d === 'stop' ? d.reason : ''
+        return {finish: reason === 'finished', limit: reason === 'output-limit', deadline: reason === 'deadline', terminal: d.d === 'stop' && d.terminal, poll: d.d === 'poll'}
+      }
       const s: M.Summary = {model: M.initialModel(), finished, lines, batches: 0}
       const d = M.decide(s, receipt ? '{"state":"exited"}' : '', elapsed, duration)
       const reason = d.d === 'stop' ? d.reason : ''
@@ -117,6 +130,29 @@ function channelHeld(): Agreement {
   const words = ['', ' ', 'm', 'mm', 'x', ' m ', 'm 1', 'm 2', 'abc', '\tm']
   return mapsHold(channel, 40, 0, (s) => {
     s.init({})
+    if (RUST_LAWS) {
+      rustCall({op: 'monitor.channelReset'})
+      for (let i = 0; i < 1400; i++) {
+        const op = r(40) === 0 ? 'flush' : 'line'
+        const text = r(3) === 0 ? words[r(words.length)]! : `m ${r(1 << 20)}`
+        const clipped = r(5) === 0
+        const p = rustCall<{hit: boolean; outs: string[]; emitted: number; pending: number; clips: number; batches: number}>({
+          op: 'monitor.channelStep',
+          opKind: op,
+          text,
+          clipped,
+          seq: i + 1,
+          literal: 'm',
+          batchMax: M.BATCH_MAX,
+        })
+        const batches = p.outs.filter((o) => o.startsWith('{"type":"monitor.batch"')).length
+        if (p.outs.length !== batches) return `push printed something other than batches: ${p.outs.join(' ')}`
+        if (batches && JSON.parse(p.outs[0]!).lines.length > M.BATCH_MAX) return 'a batch of more than 32 lines'
+        const failure = s.step({op, hit: p.hit, clipped}, {emitted: p.emitted, pending: p.pending, clips: p.clips, batches: p.batches}, {})
+        if (failure) return failure
+      }
+      return undefined
+    }
     let c = M.emptyChannel()
     for (let i = 0; i < 1400; i++) {
       const op = r(40) === 0 ? 'flush' : 'line'
@@ -158,7 +194,12 @@ function filterHeld(): Agreement {
     const previous = r(2) === 0 ? trimmed : pieces[r(pieces.length)]!
     const allowed = r(5) !== 0
     const want = filterFun().run({allowed, blank: trimmed === '', contains: trimmed.includes(literal), same: trimmed === previous})
-    const got = M.limitedMatch(text, literal, previous, allowed)
+    const got = RUST_LAWS
+      ? (() => {
+          const res = rustCall<{matched: boolean; value?: string}>({op: 'monitor.limitedMatch', text, literal, previous, allowed})
+          return res.matched ? (res.value ?? '') : null
+        })()
+      : M.limitedMatch(text, literal, previous, allowed)
     if ((got !== null) !== want.emit || (got !== null && got !== trimmed)) return {checked, failure: `limitedMatch(${JSON.stringify(text)}, ${JSON.stringify(literal)}, ${JSON.stringify(previous)})`}
     checked++
   }
@@ -194,6 +235,26 @@ function frameHeld(): Agreement {
   const chars = ['a', 'é', '🙂', ' ']
   return mapsHold(frame, 300, 0, (s) => {
     s.init({})
+    if (RUST_LAWS) {
+      rustCall({op: 'monitor.frameReset'})
+      let line = 0
+      for (let i = 0; i < 30; i++) {
+        const n = [0, 1, 7, 1000, 4095, 4096, 4097, r(9000)][r(8)]!
+        const piece = chars[r(chars.length)]!.repeat(n)
+        const ends = r(3) === 0
+        const framed = rustCall<{linesCount: number; hasLast: boolean; lastLen: number; partialLen: number; clipped: boolean}>({
+          op: 'monitor.frameStep',
+          chunk: ends ? `${piece}\n` : piece,
+          loss: false,
+          limit: M.LINE_MAX,
+        })
+        if (framed.linesCount !== (ends ? 1 : 0)) return `frameChunk completed ${framed.linesCount} lines`
+        if (framed.hasLast) line = framed.lastLen
+        const failure = s.step({add: n, ends}, {len: framed.partialLen, clipped: framed.clipped ? 1 : 0, line}, {})
+        if (failure) return failure
+      }
+      return undefined
+    }
     let f = M.emptyFrame()
     let line = 0
     for (let i = 0; i < 30; i++) {
@@ -270,6 +331,26 @@ function cursorHeld(): Agreement {
   const r = rand(83)
   return mapsHold(cursor, 300, 0, (s) => {
     s.init({})
+    if (RUST_LAWS) {
+      rustCall({op: 'monitor.cursorReset'})
+      let last = 0
+      let notices = 0
+      for (let i = 0; i < 40; i++) {
+        const kind = KINDS[r(KINDS.length)]!
+        const seq = Math.max(0, last + [-2, -1, 0, 1, 1, 1, 2, 5][r(8)]!)
+        const step = rustCall<{lossOuts: number; last: number; losses: number; finished: boolean}>({
+          op: 'monitor.cursorStep',
+          line: eventLine(seq, kind),
+          literal: 'm',
+          batchMax: M.BATCH_MAX,
+        })
+        last = step.last
+        notices += step.lossOuts
+        const failure = s.step({seq, kind}, {last: step.last, losses: step.losses, notices, finished: step.finished ? 1 : 0}, {})
+        if (failure) return failure
+      }
+      return undefined
+    }
     let m = M.initialModel()
     let notices = 0
     for (let i = 0; i < 40; i++) {

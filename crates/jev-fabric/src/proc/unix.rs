@@ -2,28 +2,32 @@
 //! and a self-pipe for `SIGINT`, `SIGTERM`, and `SIGCHLD`.
 
 use std::ffi::CString;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::fs::File;
+use std::os::unix::io::{FromRawFd, IntoRawFd};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use jev_core::report::{decode, Raw, Report, CANCELLED, STDERR_CUT, STDOUT_CUT, TIMED_OUT};
+use jev_core::report::{Raw, CANCELLED, STDERR_CUT, STDOUT_CUT, TIMED_OUT};
 use jev_core::result::{fail, CoreResult};
 
 use crate::sys::{self, SysError};
 
-pub const TAIL: usize = 32_768;
+use super::{SpoolWriter, Supervise, Tail, FAILED};
+
 const ARGS_MAX: usize = 64;
+const JOBS_MAX: usize = 32;
 const ARG_BYTES_MAX: usize = 4096;
 const TEXT_INPUT_MAX: usize = 131_072;
+const BYTES_INPUT_MAX: usize = 67_108_864;
+const LIMIT_MAX: usize = 16_777_220;
 const CWD_MAX: usize = 4096;
-pub const TIMEOUT_MAX_MS: u64 = 3_600_000;
 const TIMEOUT_EXIT: i32 = 124;
 const TERM_GRACE_MS: u64 = 500;
 const DRAIN_GRACE_MS: u64 = 100;
-const BACKSTOP_MS: u64 = 1000;
-
-pub const FAILED: &str = "native subprocess request failed";
+const BACKSTOP_MS: u64 = 50;
 
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
 static WAKE_R: AtomicI32 = AtomicI32::new(-1);
 static WAKE_W: AtomicI32 = AtomicI32::new(-1);
 
@@ -62,6 +66,24 @@ pub fn install_signal_scope() {
     }
 }
 
+pub fn cancel_scope() {
+    install_signal_scope();
+    INTERRUPT.store(libc::SIGTERM, Ordering::SeqCst);
+    let w = WAKE_W.load(Ordering::Relaxed);
+    if w >= 0 {
+        let b: u8 = 1;
+        unsafe {
+            libc::write(w, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+pub fn create_pipe() -> CoreResult<(File, File)> {
+    let (r, w) = sys::pipe_cloexec()
+        .map_err(|e| jev_core::result::ErrInfo::new(e.0, "native pipe failed"))?;
+    Ok(unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) })
+}
+
 fn drain_wake() {
     let r = WAKE_R.load(Ordering::Relaxed);
     if r < 0 {
@@ -76,66 +98,15 @@ fn drain_wake() {
     }
 }
 
-/// Circular buffer retaining the newest `limit` bytes of a stream.
-struct Tail {
-    limit: usize,
-    buf: Vec<u8>,
-    total: usize,
-    cut: bool,
-}
-
-impl Tail {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            buf: Vec::new(),
-            total: 0,
-            cut: false,
-        }
-    }
-
-    fn push(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        if self.buf.is_empty() {
-            self.buf.resize(self.limit, 0);
-        }
-        if self.total.saturating_add(data.len()) > self.limit {
-            self.cut = true;
-        }
-        let mut i = 0;
-        while i < data.len() {
-            let at = self.total % self.limit;
-            let n = (data.len() - i).min(self.limit - at);
-            self.buf[at..at + n].copy_from_slice(&data[i..i + n]);
-            i += n;
-            self.total += n;
-        }
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        if self.total == 0 {
-            return Vec::new();
-        }
-        if self.total <= self.limit {
-            return self.buf[..self.total].to_vec();
-        }
-        let at = self.total % self.limit;
-        let mut out = Vec::with_capacity(self.limit);
-        out.extend_from_slice(&self.buf[at..]);
-        out.extend_from_slice(&self.buf[..at]);
-        out
-    }
-}
-
 fn spawn_in_group(
     argv: &[String],
+    env: Option<&[(String, String)]>,
     inherit_stdin: bool,
     in_r: libc::c_int,
     out_w: libc::c_int,
     err_w: libc::c_int,
     cwd: &str,
+    session: bool,
 ) -> Result<libc::pid_t, SysError> {
     let c_args: Vec<CString> = argv
         .iter()
@@ -149,6 +120,54 @@ fn spawn_in_group(
         Some(sys::cstring(cwd)?)
     };
 
+    // Prepare explicit envp if caller supplied a custom environment.
+    let c_envs: Option<Vec<CString>> = match env {
+        Some(pairs) => Some(
+            pairs
+                .iter()
+                .map(|(k, v)| sys::cstring(&format!("{}={}", k, v)))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        None => None,
+    };
+    let env_ptrs: Option<Vec<*const libc::c_char>> = c_envs.as_ref().map(|vec| {
+        let mut p: Vec<*const libc::c_char> = vec.iter().map(|s| s.as_ptr()).collect();
+        p.push(std::ptr::null());
+        p
+    });
+
+    // When custom env is set, resolve PATH from it if argv[0] has no '/'.
+    let resolved_prog: Option<CString> = if let Some(pairs) = env {
+        if !argv[0].contains('/') {
+            let path_val = pairs
+                .iter()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let mut found = None;
+            for dir in path_val.split(':') {
+                if dir.is_empty() {
+                    continue;
+                }
+                let candidate = format!("{}/{}", dir, argv[0]);
+                if let Ok(cs) = sys::cstring(&candidate) {
+                    if unsafe { libc::access(cs.as_ptr(), libc::X_OK) } == 0 {
+                        found = Some(cs);
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                return Err(SysError(libc::ENOENT));
+            }
+            found
+        } else {
+            Some(c_args[0].clone())
+        }
+    } else {
+        None
+    };
+
     let (err_pipe_r, err_pipe_w) = sys::pipe_cloexec()?;
 
     let pid = unsafe { libc::fork() };
@@ -160,10 +179,15 @@ fn spawn_in_group(
     }
 
     if pid == 0 {
-        // Child: async-signal-safe syscalls only.
         unsafe {
             libc::close(err_pipe_r);
-            libc::setpgid(0, 0);
+            if session {
+                if libc::setsid() < 0 {
+                    libc::setpgid(0, 0);
+                }
+            } else {
+                libc::setpgid(0, 0);
+            }
 
             let mut empty: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut empty);
@@ -194,24 +218,27 @@ fn spawn_in_group(
 
             if let Some(ref dir) = c_cwd {
                 if libc::chdir(dir.as_ptr()) != 0 {
-                    let e = SysError::last().0;
-                    let bytes = e.to_ne_bytes();
-                    libc::write(err_pipe_w, bytes.as_ptr() as *const libc::c_void, 4);
+                    let e = SysError::last().0.to_ne_bytes();
+                    libc::write(err_pipe_w, e.as_ptr() as *const libc::c_void, 4);
                     libc::_exit(127);
                 }
             }
 
-            libc::execvp(arg_ptrs[0], arg_ptrs.as_ptr());
-            let e = SysError::last().0;
-            let bytes = e.to_ne_bytes();
-            libc::write(err_pipe_w, bytes.as_ptr() as *const libc::c_void, 4);
+            if let (Some(ref prog), Some(ref ep)) = (resolved_prog, env_ptrs) {
+                libc::execve(prog.as_ptr(), arg_ptrs.as_ptr(), ep.as_ptr());
+            } else {
+                libc::execvp(arg_ptrs[0], arg_ptrs.as_ptr());
+            }
+            let e = SysError::last().0.to_ne_bytes();
+            libc::write(err_pipe_w, e.as_ptr() as *const libc::c_void, 4);
             libc::_exit(127);
         }
     }
 
-    // Parent: ensure pgrp is established immediately, then read exec status.
-    unsafe {
-        libc::setpgid(pid, pid);
+    if !session {
+        unsafe {
+            libc::setpgid(pid, pid);
+        }
     }
     sys::close_quietly(err_pipe_w);
 
@@ -247,44 +274,96 @@ fn spawn_in_group(
     Ok(pid)
 }
 
-fn validate_request(argv: &[String], input: &[u8], timeout_ms: u64, cwd: &str) -> bool {
-    if cwd.len() > CWD_MAX || cwd.as_bytes().contains(&0) || (!cwd.is_empty() && !cwd.starts_with('/')) {
+fn validate_request(s: &Supervise<'_>) -> bool {
+    let input_max = if s.bytes_input {
+        BYTES_INPUT_MAX
+    } else {
+        TEXT_INPUT_MAX
+    };
+    if s.cwd.len() > CWD_MAX
+        || s.cwd.as_bytes().contains(&0)
+        || (!s.cwd.is_empty() && !s.cwd.starts_with('/'))
+    {
         return false;
     }
-    if argv.is_empty() || argv.len() > ARGS_MAX || argv[0].is_empty() {
+    if s.argv.is_empty() || s.argv.len() > ARGS_MAX || s.argv[0].is_empty() {
         return false;
     }
-    if argv.iter().any(|a| a.as_bytes().contains(&0) || a.len() > ARG_BYTES_MAX) {
+    if s.argv
+        .iter()
+        .any(|a| a.as_bytes().contains(&0) || a.len() > ARG_BYTES_MAX)
+    {
         return false;
     }
-    if input.len() > TEXT_INPUT_MAX {
+    if s.input.len() > input_max {
         return false;
     }
-    (1..=TIMEOUT_MAX_MS).contains(&timeout_ms)
+    if s.limit < 1 || s.limit > LIMIT_MAX {
+        return false;
+    }
+    if s.stdin_file.is_some() && s.inherit_stdin {
+        return false;
+    }
+    (1..=s.timeout_max).contains(&s.timeout_ms)
 }
 
-pub fn run_in(
-    argv: &[String],
-    input: &str,
-    timeout_ms: u64,
-    inherit_stdin: bool,
-    cwd: &str,
-) -> CoreResult<Report> {
+struct RunningGuard;
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn supervise_bytes(mut s: Supervise<'_>) -> CoreResult<Raw<Vec<u8>>> {
     install_signal_scope();
-    let input_bytes = input.as_bytes();
-    if !validate_request(argv, input_bytes, timeout_ms, cwd) {
+    let (log_out, log_err) = match s.logs.take() {
+        Some((o, e)) => (Some(o), Some(e)),
+        None => (None, None),
+    };
+    let mut out_spool = SpoolWriter::new(log_out, s.rolling);
+    let mut err_spool = SpoolWriter::new(log_err, s.rolling);
+
+    if !validate_request(&s) {
+        out_spool.finish();
+        err_spool.finish();
         return fail(libc::EINVAL, FAILED);
     }
+    if RUNNING.fetch_add(1, Ordering::SeqCst) >= JOBS_MAX {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        out_spool.finish();
+        err_spool.finish();
+        return fail(libc::EAGAIN, FAILED);
+    }
+    let _guard = RunningGuard;
+
     if INTERRUPT.load(Ordering::SeqCst) != 0 {
+        out_spool.finish();
+        err_spool.finish();
         return fail(libc::EINTR, FAILED);
     }
 
-    let (mut in_r, mut in_w) = if inherit_stdin {
+    if s.rolling {
+        out_spool.write_head(0);
+        err_spool.write_head(0);
+        if let Some(e) = out_spool.error.or(err_spool.error) {
+            out_spool.finish();
+            err_spool.finish();
+            return fail(e, FAILED);
+        }
+    }
+
+    let (mut in_r, mut in_w) = if let Some(stdin_file) = s.stdin_file.take() {
+        (stdin_file.into_raw_fd(), -1)
+    } else if s.inherit_stdin {
         (-1, -1)
     } else {
         match sys::pipe_cloexec() {
             Ok(p) => p,
-            Err(e) => return fail(e.0, FAILED),
+            Err(e) => {
+                out_spool.finish();
+                err_spool.finish();
+                return fail(e.0, FAILED);
+            }
         }
     };
     let (mut out_r, out_w) = match sys::pipe_cloexec() {
@@ -292,6 +371,8 @@ pub fn run_in(
         Err(e) => {
             sys::close_quietly(in_r);
             sys::close_quietly(in_w);
+            out_spool.finish();
+            err_spool.finish();
             return fail(e.0, FAILED);
         }
     };
@@ -302,11 +383,22 @@ pub fn run_in(
             sys::close_quietly(in_w);
             sys::close_quietly(out_r);
             sys::close_quietly(out_w);
+            out_spool.finish();
+            err_spool.finish();
             return fail(e.0, FAILED);
         }
     };
 
-    let pid = match spawn_in_group(argv, inherit_stdin, in_r, out_w, err_w, cwd) {
+    let pid = match spawn_in_group(
+        s.argv,
+        s.env.as_deref(),
+        s.inherit_stdin,
+        in_r,
+        out_w,
+        err_w,
+        s.cwd,
+        s.session,
+    ) {
         Ok(p) => p,
         Err(e) => {
             sys::close_quietly(in_r);
@@ -315,9 +407,15 @@ pub fn run_in(
             sys::close_quietly(out_w);
             sys::close_quietly(err_r);
             sys::close_quietly(err_w);
+            out_spool.finish();
+            err_spool.finish();
             return fail(e.0, FAILED);
         }
     };
+
+    if let Some(on_spawn) = s.on_spawn.take() {
+        on_spawn(pid as u32);
+    }
 
     sys::close_quietly(in_r);
     in_r = -1;
@@ -326,7 +424,7 @@ pub fn run_in(
     sys::close_quietly(err_w);
 
     if in_w >= 0 {
-        if input_bytes.is_empty() {
+        if s.input.is_empty() {
             sys::close_quietly(in_w);
             in_w = -1;
         } else if let Err(e) = sys::set_nonblock(in_w) {
@@ -335,21 +433,23 @@ pub fn run_in(
             sys::close_quietly(in_w);
             sys::close_quietly(out_r);
             sys::close_quietly(err_r);
+            out_spool.finish();
+            err_spool.finish();
             return fail(e.0, FAILED);
         }
     }
     let _ = sys::set_nonblock(out_r);
     let _ = sys::set_nonblock(err_r);
 
-    let mut out_tail = Tail::new(TAIL);
-    let mut err_tail = Tail::new(TAIL);
+    let mut out_tail = Tail::new(s.limit);
+    let mut err_tail = Tail::new(s.limit);
     let mut flags: u32 = 0;
     let mut code: i32 = 0;
     let mut status: libc::c_int = 0;
     let mut reaped = false;
     let mut sent = 0usize;
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(s.timeout_ms);
     let mut term_at: Option<Instant> = None;
     let mut exited_at: Option<Instant> = None;
 
@@ -361,9 +461,16 @@ pub fn run_in(
         let now = Instant::now();
 
         let sig = INTERRUPT.load(Ordering::SeqCst);
-        if !reaped && sig != 0 && (flags & CANCELLED) == 0 {
+        let aborted = s
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst));
+        if !reaped && (sig != 0 || aborted) && (flags & CANCELLED) == 0 {
             flags |= CANCELLED;
-            code = 128 + sig;
+            let report_sig = s
+                .cancelled_as
+                .unwrap_or(if sig != 0 { sig } else { libc::SIGTERM });
+            code = 128 + report_sig;
             sys::kill_group(pid, libc::SIGTERM);
             term_at = Some(now);
         } else if let Some(t0) = term_at {
@@ -397,6 +504,8 @@ pub fn run_in(
                     sys::close_quietly(in_w);
                     sys::close_quietly(out_r);
                     sys::close_quietly(err_r);
+                    out_spool.finish();
+                    err_spool.finish();
                     return fail(e.0, FAILED);
                 }
             }
@@ -412,6 +521,17 @@ pub fn run_in(
                 }
                 break;
             }
+        }
+
+        if let Some(e) = out_spool.error.or(err_spool.error) {
+            sys::kill_group(pid, libc::SIGKILL);
+            let _ = sys::waitpid(pid, true);
+            sys::close_quietly(in_w);
+            sys::close_quietly(out_r);
+            sys::close_quietly(err_r);
+            out_spool.finish();
+            err_spool.finish();
+            return fail(e, FAILED);
         }
 
         if reaped && out_r < 0 && err_r < 0 {
@@ -442,28 +562,51 @@ pub fn run_in(
         }
 
         let mut pfds = [
-            libc::pollfd { fd: wake_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: out_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: err_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: in_w, events: libc::POLLOUT, revents: 0 },
+            libc::pollfd {
+                fd: wake_r,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: out_r,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: err_r,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: in_w,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
         ];
         let nfds = if in_w >= 0 { 4 } else { 3 };
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
-        if rc < 0 {
-            if SysError::last().0 == libc::EINTR {
-                continue;
-            }
+        if rc < 0 && SysError::last().0 == libc::EINTR {
+            continue;
         }
 
         if out_r >= 0 && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             loop {
                 let n = unsafe {
-                    libc::read(out_r, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
+                    libc::read(
+                        out_r,
+                        read_buf.as_mut_ptr() as *mut libc::c_void,
+                        read_buf.len(),
+                    )
                 };
                 if n > 0 {
-                    out_tail.push(&read_buf[..n as usize]);
+                    let chunk = &read_buf[..n as usize];
+                    out_spool.write(chunk);
+                    out_tail.push(chunk);
                     if out_tail.cut {
                         flags |= STDOUT_CUT;
+                    }
+                    if let Some(ref cb) = s.on_output {
+                        cb();
                     }
                 } else if n == 0 {
                     sys::close_quietly(out_r);
@@ -487,12 +630,21 @@ pub fn run_in(
         if err_r >= 0 && (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             loop {
                 let n = unsafe {
-                    libc::read(err_r, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
+                    libc::read(
+                        err_r,
+                        read_buf.as_mut_ptr() as *mut libc::c_void,
+                        read_buf.len(),
+                    )
                 };
                 if n > 0 {
-                    err_tail.push(&read_buf[..n as usize]);
+                    let chunk = &read_buf[..n as usize];
+                    err_spool.write(chunk);
+                    err_tail.push(chunk);
                     if err_tail.cut {
                         flags |= STDERR_CUT;
+                    }
+                    if let Some(ref cb) = s.on_output {
+                        cb();
                     }
                 } else if n == 0 {
                     sys::close_quietly(err_r);
@@ -517,13 +669,13 @@ pub fn run_in(
             let n = unsafe {
                 libc::write(
                     in_w,
-                    input_bytes[sent..].as_ptr() as *const libc::c_void,
-                    input_bytes.len() - sent,
+                    s.input[sent..].as_ptr() as *const libc::c_void,
+                    s.input.len() - sent,
                 )
             };
             if n > 0 {
                 sent += n as usize;
-                if sent >= input_bytes.len() {
+                if sent >= s.input.len() {
                     sys::close_quietly(in_w);
                     in_w = -1;
                 }
@@ -540,17 +692,17 @@ pub fn run_in(
     sys::close_quietly(in_w);
     sys::close_quietly(out_r);
     sys::close_quietly(err_r);
+    out_spool.finish();
+    err_spool.finish();
 
     if (flags & (TIMED_OUT | CANCELLED)) == 0 {
         code = sys::exit_code(status);
     }
 
-    let stdout = String::from_utf8_lossy(&out_tail.into_bytes()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_tail.into_bytes()).into_owned();
-    Ok(decode(Raw {
+    Ok(Raw {
         code,
         flags,
-        stdout,
-        stderr,
-    }))
+        stdout: out_tail.into_bytes(),
+        stderr: err_tail.into_bytes(),
+    })
 }

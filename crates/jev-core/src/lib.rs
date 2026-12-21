@@ -9,11 +9,15 @@ extern crate alloc;
 
 pub mod cli;
 pub mod codec;
+pub mod jev_core;
 pub mod jobs;
+pub mod monitor;
 pub mod print;
 pub mod report;
 pub mod result;
+pub mod spool;
 pub mod store;
+pub mod streams;
 pub mod text;
 pub mod time;
 pub mod wire;

@@ -1,9 +1,10 @@
 //! Windows process-tree supervisor using Job Objects
 //! (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`), `PATHEXT`
-//! resolution, bounded 32 KiB tail readers, and `SetConsoleCtrlHandler`.
+//! resolution, bounded tail & spool readers, and `SetConsoleCtrlHandler`.
 
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +13,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jev_core::cli::is_absolute_cwd;
-use jev_core::report::{decode, Raw, Report, CANCELLED, STDERR_CUT, STDOUT_CUT, TIMED_OUT};
+use jev_core::report::{Raw, CANCELLED, STDERR_CUT, STDOUT_CUT, TIMED_OUT};
 use jev_core::result::{fail, CoreResult};
 
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, WAIT_OBJECT_0};
@@ -24,15 +25,18 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
 };
 
-use super::{Tail, FAILED, TAIL, TIMEOUT_MAX_MS};
+use super::{SpoolWriter, Supervise, Tail, FAILED};
 
 const ARGS_MAX: usize = 64;
 const ARG_BYTES_MAX: usize = 4096;
 const TEXT_INPUT_MAX: usize = 131_072;
+const BYTES_INPUT_MAX: usize = 67_108_864;
+const LIMIT_MAX: usize = 16_777_220;
 const CWD_MAX: usize = 4096;
 const TIMEOUT_EXIT: i32 = 124;
 const DRAIN_GRACE_MS: u64 = 100;
@@ -60,6 +64,21 @@ pub fn install_signal_scope() {
             SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         }
     }
+}
+
+pub fn cancel_scope() {
+    install_signal_scope();
+    INTERRUPT.store(15, Ordering::SeqCst);
+}
+
+pub fn create_pipe() -> CoreResult<(File, File)> {
+    let mut r: HANDLE = std::ptr::null_mut();
+    let mut w: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 0) };
+    if ok == 0 {
+        return fail(5, "native pipe failed");
+    }
+    Ok(unsafe { (File::from_raw_handle(r as _), File::from_raw_handle(w as _)) })
 }
 
 struct JobHandle(HANDLE);
@@ -222,28 +241,41 @@ fn quote_cmd_arg(arg: &str) -> String {
     out
 }
 
-fn validate_request(argv: &[String], input: &[u8], timeout_ms: u64, cwd: &str) -> bool {
-    if cwd.len() > CWD_MAX || cwd.as_bytes().contains(&0) || (!cwd.is_empty() && !is_absolute_cwd(cwd)) {
+fn validate_request(s: &Supervise<'_>) -> bool {
+    let input_max = if s.bytes_input {
+        BYTES_INPUT_MAX
+    } else {
+        TEXT_INPUT_MAX
+    };
+    if s.cwd.len() > CWD_MAX
+        || s.cwd.as_bytes().contains(&0)
+        || (!s.cwd.is_empty() && !is_absolute_cwd(s.cwd))
+    {
         return false;
     }
-    if argv.is_empty() || argv.len() > ARGS_MAX || argv[0].is_empty() {
+    if s.argv.is_empty() || s.argv.len() > ARGS_MAX || s.argv[0].is_empty() {
         return false;
     }
-    if argv
+    if s.argv
         .iter()
         .any(|a| a.as_bytes().contains(&0) || a.len() > ARG_BYTES_MAX)
     {
         return false;
     }
-    if input.len() > TEXT_INPUT_MAX {
+    if s.input.len() > input_max {
         return false;
     }
-    (1..=TIMEOUT_MAX_MS).contains(&timeout_ms)
+    if s.limit < 1 || s.limit > LIMIT_MAX {
+        return false;
+    }
+    (1..=s.timeout_max).contains(&s.timeout_ms)
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
     mut reader: R,
     tail: Arc<Mutex<Tail>>,
+    spool: Arc<Mutex<SpoolWriter>>,
+    on_output: Option<Arc<dyn Fn() + Send + Sync>>,
     done: mpsc::Sender<()>,
 ) {
     std::thread::spawn(move || {
@@ -252,8 +284,18 @@ fn spawn_reader<R: Read + Send + 'static>(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(&buf[..n]);
+                    let chunk = &buf[..n];
+                    {
+                        let mut sp = spool.lock().unwrap_or_else(|e| e.into_inner());
+                        sp.write(chunk);
+                    }
+                    {
+                        let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(chunk);
+                    }
+                    if let Some(ref cb) = on_output {
+                        cb();
+                    }
                 }
                 Err(_) => break,
             }
@@ -262,35 +304,54 @@ fn spawn_reader<R: Read + Send + 'static>(
     });
 }
 
-pub fn run_in(
-    argv: &[String],
-    input: &str,
-    timeout_ms: u64,
-    inherit_stdin: bool,
-    cwd: &str,
-) -> CoreResult<Report> {
+pub fn supervise_bytes(mut s: Supervise<'_>) -> CoreResult<Raw<Vec<u8>>> {
     install_signal_scope();
-    let input_bytes = input.as_bytes();
-    if !validate_request(argv, input_bytes, timeout_ms, cwd) {
+    let (log_out, log_err) = match s.logs.take() {
+        Some((o, e)) => (Some(o), Some(e)),
+        None => (None, None),
+    };
+    let out_spool = Arc::new(Mutex::new(SpoolWriter::new(log_out, s.rolling)));
+    let err_spool = Arc::new(Mutex::new(SpoolWriter::new(log_err, s.rolling)));
+
+    let finish_spools = || {
+        out_spool.lock().unwrap_or_else(|e| e.into_inner()).finish();
+        err_spool.lock().unwrap_or_else(|e| e.into_inner()).finish();
+    };
+
+    if !validate_request(&s) {
+        finish_spools();
         return fail(EINVAL, FAILED);
     }
     if INTERRUPT.load(Ordering::SeqCst) != 0 {
+        finish_spools();
         return fail(EINTR, FAILED);
     }
 
-    let work_dir = if cwd.is_empty() {
+    if s.rolling {
+        out_spool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_head(0);
+        err_spool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_head(0);
+    }
+
+    let work_dir = if s.cwd.is_empty() {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     } else {
-        PathBuf::from(cwd)
+        PathBuf::from(s.cwd)
     };
-    let Some(resolved) = resolve_program(&argv[0], &work_dir) else {
+    let Some(resolved) = resolve_program(&s.argv[0], &work_dir) else {
+        finish_spools();
         return fail(ENOENT, FAILED);
     };
 
     let mut cmd = match resolved {
         ResolvedProgram::Direct(path) => {
             let mut c = Command::new(path);
-            c.args(&argv[1..]);
+            c.args(&s.argv[1..]);
             c
         }
         ResolvedProgram::CmdScript(path) => {
@@ -298,7 +359,7 @@ pub fn run_in(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("cmd.exe"));
             let mut line = quote_cmd_arg(&path.to_string_lossy());
-            for arg in &argv[1..] {
+            for arg in &s.argv[1..] {
                 line.push(' ');
                 line.push_str(&quote_cmd_arg(arg));
             }
@@ -309,12 +370,20 @@ pub fn run_in(
         }
     };
 
-    if !cwd.is_empty() {
-        cmd.current_dir(cwd);
+    if !s.cwd.is_empty() {
+        cmd.current_dir(s.cwd);
     }
-    cmd.stdin(if inherit_stdin {
+    if let Some(ref pairs) = s.env {
+        cmd.env_clear();
+        for (k, v) in pairs {
+            cmd.env(k, v);
+        }
+    }
+    cmd.stdin(if let Some(f) = s.stdin_file.take() {
+        Stdio::from(f)
+    } else if s.inherit_stdin {
         Stdio::inherit()
-    } else if input_bytes.is_empty() {
+    } else if s.input.is_empty() {
         Stdio::null()
     } else {
         Stdio::piped()
@@ -327,6 +396,7 @@ pub fn run_in(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            finish_spools();
             let code = match e.kind() {
                 std::io::ErrorKind::NotFound => ENOENT,
                 _ => e.raw_os_error().unwrap_or(1),
@@ -334,6 +404,7 @@ pub fn run_in(
             return fail(code, FAILED);
         }
     };
+    let pid = child.id();
     let job = job.and_then(|j| {
         if j.assign(child.as_raw_handle() as HANDLE) {
             Some(j)
@@ -341,39 +412,59 @@ pub fn run_in(
             None
         }
     });
+    if let Some(on_spawn) = s.on_spawn.take() {
+        on_spawn(pid);
+    }
 
     if let Some(mut stdin_pipe) = child.stdin.take() {
-        let owned = input_bytes.to_vec();
+        let owned = s.input.to_vec();
         std::thread::spawn(move || {
             let _ = stdin_pipe.write_all(&owned);
         });
     }
 
-    let out_tail = Arc::new(Mutex::new(Tail::new(TAIL)));
-    let err_tail = Arc::new(Mutex::new(Tail::new(TAIL)));
+    let out_tail = Arc::new(Mutex::new(Tail::new(s.limit)));
+    let err_tail = Arc::new(Mutex::new(Tail::new(s.limit)));
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, Arc::clone(&out_tail), out_tx);
+        spawn_reader(
+            stdout,
+            Arc::clone(&out_tail),
+            Arc::clone(&out_spool),
+            s.on_output.clone(),
+            out_tx,
+        );
     } else {
         let _ = out_tx.send(());
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, Arc::clone(&err_tail), err_tx);
+        spawn_reader(
+            stderr,
+            Arc::clone(&err_tail),
+            Arc::clone(&err_spool),
+            s.on_output.clone(),
+            err_tx,
+        );
     } else {
         let _ = err_tx.send(());
     }
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(s.timeout_ms);
     let mut flags: u32 = 0;
     let mut code: i32 = 0;
     let mut exited = false;
 
     while !exited {
         let sig = INTERRUPT.load(Ordering::SeqCst);
-        if sig != 0 && (flags & CANCELLED) == 0 {
+        let aborted = s
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst));
+        if (sig != 0 || aborted) && (flags & CANCELLED) == 0 {
             flags |= CANCELLED;
-            code = 128 + sig;
+            let report_sig = s.cancelled_as.unwrap_or(if sig != 0 { sig } else { 15 });
+            code = 128 + report_sig;
             if let Some(ref j) = job {
                 j.terminate();
             } else {
@@ -413,7 +504,6 @@ pub fn run_in(
         }
     }
 
-    // Drain stdout/stderr up to 100 ms post-exit (matching Unix DRAIN_GRACE_MS).
     let drain_deadline = Instant::now() + Duration::from_millis(DRAIN_GRACE_MS);
     let out_done = out_rx
         .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
@@ -422,16 +512,18 @@ pub fn run_in(
         .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
         .is_ok();
 
+    finish_spools();
+
     let (stdout_bytes, out_cut) = {
         let mut g = out_tail.lock().unwrap_or_else(|e| e.into_inner());
         let cut = g.cut || !out_done;
-        let taken = std::mem::replace(&mut *g, Tail::new(TAIL));
+        let taken = std::mem::replace(&mut *g, Tail::new(s.limit));
         (taken.into_bytes(), cut)
     };
     let (stderr_bytes, err_cut) = {
         let mut g = err_tail.lock().unwrap_or_else(|e| e.into_inner());
         let cut = g.cut || !err_done;
-        let taken = std::mem::replace(&mut *g, Tail::new(TAIL));
+        let taken = std::mem::replace(&mut *g, Tail::new(s.limit));
         (taken.into_bytes(), cut)
     };
     if out_cut {
@@ -441,12 +533,10 @@ pub fn run_in(
         flags |= STDERR_CUT;
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    Ok(decode(Raw {
+    Ok(Raw {
         code,
         flags,
-        stdout,
-        stderr,
-    }))
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
 }

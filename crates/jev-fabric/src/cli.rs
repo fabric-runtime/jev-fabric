@@ -3,7 +3,6 @@ use std::io::{self, Write};
 
 use jev_core::cli::{self, DefaultLimit, Launch, Plan};
 use jev_core::codec;
-use jev_core::jobs::{self, Probe};
 use jev_core::report;
 use jev_core::result::{died, CoreResult, ErrInfo};
 #[cfg(unix)]
@@ -12,6 +11,8 @@ use jev_core::wire;
 
 #[cfg(feature = "http")]
 use crate::http::HttpClient;
+use crate::jobs;
+use crate::monitor;
 use crate::proc;
 use crate::store;
 use crate::time;
@@ -119,37 +120,19 @@ fn validate_file(path: &str) -> i32 {
     }
 }
 
-fn list_jobs() -> i32 {
-    let (ids, truncated) = match store::list_ids(1024) {
-        Ok(r) => r,
-        Err(e) => return die(&e),
+fn run_lines(res: impl FnOnce(&mut dyn FnMut(&str)) -> CoreResult<()>) -> i32 {
+    let mut out = |line: &str| {
+        let _ = io::stdout().write_all(line.as_bytes());
+        let _ = io::stdout().write_all(b"\n");
+        let _ = io::stdout().flush();
     };
-    let mut entries = Vec::new();
-    for id in ids {
-        let meta = store::read_job_file(&id, "meta.json", jobs::META_LIMIT);
-        let receipt = store::read_job_file(&id, "receipt.json", jobs::SPOOL_LIMIT);
-        let ready = store::read_job_file(&id, "ready", 64);
-        match jobs::classify(&id, &meta, &receipt, &ready, false) {
-            Probe::Skip => {}
-            Probe::Known(entry) => entries.push(entry),
-            Probe::Lease(m) => {
-                let live = store::probe_lease(&id).unwrap_or(false);
-                if live {
-                    entries.push(jobs::unsettled(&id, &m, "running", ""));
-                } else {
-                    let again = store::read_job_file(&id, "receipt.json", jobs::SPOOL_LIMIT);
-                    if let Some(e) = jobs::dead(&id, &m, &again) {
-                        entries.push(e);
-                    }
-                }
-            }
-        }
+    match res(&mut out) {
+        Ok(()) => 0,
+        Err(e) => die(&e),
     }
-    print_out(&format!("{}\n", jobs::list_json(&entries, truncated)));
-    0
 }
 
-fn dispatch_pass(args: &[String]) -> i32 {
+fn dispatch(args: &[String]) -> i32 {
     let n = args.len();
     let verb = args.first().map(String::as_str).unwrap_or("");
     if n == 0 || (verb == "--help" && n == 1) {
@@ -170,16 +153,14 @@ fn dispatch_pass(args: &[String]) -> i32 {
     if verb == "validate" && n == 2 {
         return validate_file(&args[1]);
     }
-    if verb == "list" && n == 1 {
-        return list_jobs();
+    if verb == "watch" {
+        return run_lines(|out| monitor::command(args, out, None));
     }
     #[cfg(feature = "http")]
     if verb == "__probe-http-init" && n == 1 {
-        // Exercises the rustls/ureq client initialization in smoke/CI tests without network IO.
         let ca = std::env::var("CURL_CA_BUNDLE").ok();
         return match HttpClient::new(ca.as_deref()) {
             Ok(client) => {
-                // Keep `post_bounded` reachable from release builds so LTO links the full stack.
                 if std::env::var("JEV_FABRIC_HTTP_PROBE_URL").is_ok() {
                     let _ = client.post_bounded("https://127.0.0.1:0/", &[], "{}", 1, 1);
                 }
@@ -188,17 +169,15 @@ fn dispatch_pass(args: &[String]) -> i32 {
             Err(e) => die(&e),
         };
     }
-    die(&ErrInfo::new(2, jobs::JOB_USAGE))
+    run_lines(|out| jobs::command(args, out))
 }
 
 fn execute_plan(command: &str, args: &[String], ms: u64, input: bool, launch: &Launch) -> i32 {
     if command == "exec" {
         return execute(args, ms, input, &launch.cwd);
     }
-    die(&ErrInfo::new(
-        2,
-        format!("verb `{}` is not yet ported in the Rust vertical slice", command),
-    ))
+    let canon = cli::canonical(command, args, ms, input, launch);
+    dispatch(&canon)
 }
 
 pub fn main_with(args: &[String]) -> i32 {
@@ -207,7 +186,7 @@ pub fn main_with(args: &[String]) -> i32 {
         Err(e) => return die(&e),
     };
     match plan {
-        Plan::Pass { args } => dispatch_pass(&args),
+        Plan::Pass { args } => dispatch(&args),
         Plan::Timed {
             command,
             args,

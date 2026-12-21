@@ -6,6 +6,15 @@ fn main() {
     } else {
         &given[..]
     };
-    let code = jev_fabric::cli::main_with(args);
+    let verb = if args.first().map(String::as_str) == Some("--") {
+        &args[1..]
+    } else {
+        args
+    };
+    let code = if verb.first().map(String::as_str) == Some("__job-worker") {
+        jev_fabric::jobs::worker_main(verb)
+    } else {
+        jev_fabric::cli::main_with(args)
+    };
     std::process::exit(code);
 }

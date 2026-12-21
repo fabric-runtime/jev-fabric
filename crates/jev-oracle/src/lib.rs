@@ -1,11 +1,74 @@
 //! Oracle exposing Rust `jev-core` (and `jev-fabric::store`) for native
 //! `gdp-wired` law checks (`laws/*.ts`) via both C FFI (`cdylib`) and stdio.
 
+use std::sync::{Mutex, OnceLock};
+
 use jev_core::codec::{self, field, Json};
+use jev_core::jev_core as jev_policy;
+use jev_core::jobs as jobs_core;
+use jev_core::monitor as monitor_core;
 use jev_core::print::{boolean, quote};
+use jev_core::result::ErrInfo;
+use jev_core::spool as spool_core;
 use jev_core::store as store_core;
 use jev_core::time as time_core;
 use jev_core::wire;
+
+struct OracleState {
+    channel: monitor_core::Channel,
+    frame: monitor_core::Frame,
+    model: monitor_core::Model,
+    ring: jobs_core::Ring,
+}
+
+fn oracle_state() -> &'static Mutex<OracleState> {
+    static STATE: OnceLock<Mutex<OracleState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(OracleState {
+            channel: monitor_core::Channel::default(),
+            frame: monitor_core::Frame::default(),
+            model: monitor_core::Model::default(),
+            ring: jobs_core::Ring::empty(),
+        })
+    })
+}
+
+fn with_home<T>(home: &str, f: impl FnOnce() -> T) -> T {
+    let saved = std::env::var_os("JEV_FABRIC_HOME");
+    std::env::set_var("JEV_FABRIC_HOME", home);
+    let out = f();
+    match saved {
+        Some(v) => std::env::set_var("JEV_FABRIC_HOME", v),
+        None => std::env::remove_var("JEV_FABRIC_HOME"),
+    }
+    out
+}
+
+fn byte_array_field(obj: &Json, key: &str) -> Vec<u8> {
+    match field(obj, key) {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Json::Num(lex) => lex.parse::<u8>().ok(),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn str_array_field(obj: &Json, key: &str) -> Vec<String> {
+    match field(obj, key) {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Json::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
 
 fn str_field<'a>(obj: &'a Json, key: &str) -> &'a str {
     match field(obj, key) {
@@ -221,6 +284,329 @@ fn handle(req: &Json) -> String {
                     e.code,
                     quote(&e.message)
                 ),
+            }
+        }
+        "spool.span" => {
+            let retained = u64_field(req, "retained").unwrap_or(0);
+            let count = u64_field(req, "count").unwrap_or(0);
+            let offset = u64_field(req, "offset").unwrap_or(0);
+            let max = u64_field(req, "max").unwrap_or(0);
+            let s = spool_core::span(retained, count, offset, max);
+            format!(
+                "{{\"start\":{},\"length\":{},\"omitted\":{}}}",
+                s.start, s.length, s.omitted
+            )
+        }
+        "spool.slices" => {
+            let start = u64_field(req, "start").unwrap_or(0);
+            let length = u64_field(req, "length").unwrap_or(0);
+            let sl = spool_core::slices(start, length);
+            let items: Vec<String> = sl
+                .iter()
+                .map(|s| format!("{{\"at\":{},\"length\":{}}}", s.at, s.length))
+                .collect();
+            format!("{{\"slices\":[{}]}}", items.join(","))
+        }
+        "spool.overwritten" => {
+            let start = u64_field(req, "start").unwrap_or(0);
+            let length = u64_field(req, "length").unwrap_or(0);
+            let after = u64_field(req, "after").unwrap_or(0);
+            format!(
+                "{{\"lost\":{}}}",
+                spool_core::overwritten(start, length, after)
+            )
+        }
+        "spool.held" => {
+            let bytes = byte_array_field(req, "bytes");
+            format!("{{\"held\":{}}}", spool_core::held(&bytes))
+        }
+        "spool.kept" => {
+            let bytes = byte_array_field(req, "bytes");
+            let ended = bool_field(req, "ended");
+            format!("{{\"len\":{}}}", spool_core::kept(&bytes, ended).len())
+        }
+        "spool.answerNow" => {
+            let expired = bool_field(req, "expired");
+            let returned = bool_field(req, "returned");
+            let eof = bool_field(req, "eof");
+            format!(
+                "{{\"answer\":{}}}",
+                boolean(spool_core::answer_now(expired, returned, eof))
+            )
+        }
+        "monitor.decide" => {
+            let s = monitor_core::Summary {
+                finished: bool_field(req, "finished"),
+                lines: u64_field(req, "lines").unwrap_or(0) as usize,
+                batches: 0,
+            };
+            let receipt = str_field(req, "receipt");
+            let elapsed = u64_field(req, "elapsed").unwrap_or(0);
+            let duration = u64_field(req, "duration").unwrap_or(0);
+            match monitor_core::decide(&s, receipt, elapsed, duration) {
+                monitor_core::Decision::Poll => {
+                    "{\"d\":\"poll\",\"reason\":\"\",\"terminal\":false}".to_string()
+                }
+                monitor_core::Decision::Stop { reason, terminal } => format!(
+                    "{{\"d\":\"stop\",\"reason\":{},\"terminal\":{}}}",
+                    quote(reason.as_str()),
+                    boolean(terminal)
+                ),
+            }
+        }
+        "monitor.channelReset" => {
+            let mut st = oracle_state().lock().unwrap();
+            st.channel = monitor_core::Channel::default();
+            "{\"ok\":true}".to_string()
+        }
+        "monitor.channelStep" => {
+            let op_kind = str_field(req, "opKind");
+            let text = str_field(req, "text");
+            let clipped = bool_field(req, "clipped");
+            let seq = u64_field(req, "seq").unwrap_or(0) as u32;
+            let literal = str_field(req, "literal");
+            let batch_max = u64_field(req, "batchMax").unwrap_or(monitor_core::BATCH_MAX as u64) as usize;
+            let mut st = oracle_state().lock().unwrap();
+            let hit = jev_policy::monitor(text, literal, &st.channel.previous).is_some();
+            let c = std::mem::take(&mut st.channel);
+            let p = if op_kind == "flush" {
+                monitor_core::flush("stdout", c)
+            } else {
+                monitor_core::push(
+                    "stdout",
+                    c,
+                    monitor_core::Line {
+                        text: text.to_string(),
+                        clipped,
+                    },
+                    seq,
+                    literal,
+                    batch_max,
+                )
+            };
+            st.channel = p.channel;
+            let outs: Vec<String> = p.outs.iter().map(|o| quote(o)).collect();
+            format!(
+                "{{\"hit\":{},\"outs\":[{}],\"emitted\":{},\"pending\":{},\"clips\":{},\"batches\":{}}}",
+                boolean(hit),
+                outs.join(","),
+                st.channel.emitted,
+                st.channel.pending.lines.len(),
+                st.channel.pending.clipped,
+                st.channel.batches
+            )
+        }
+        "monitor.limitedMatch" => {
+            let text = str_field(req, "text");
+            let literal = str_field(req, "literal");
+            let previous = str_field(req, "previous");
+            let allowed = bool_field(req, "allowed");
+            match monitor_core::limited_match(text, literal, previous, allowed) {
+                Some(v) => format!("{{\"matched\":true,\"value\":{}}}", quote(&v)),
+                None => "{\"matched\":false}".to_string(),
+            }
+        }
+        "monitor.frameReset" => {
+            let mut st = oracle_state().lock().unwrap();
+            st.frame = monitor_core::Frame::default();
+            "{\"ok\":true}".to_string()
+        }
+        "monitor.frameStep" => {
+            let chunk = str_field(req, "chunk");
+            let loss = bool_field(req, "loss");
+            let limit = u64_field(req, "limit").unwrap_or(monitor_core::LINE_MAX as u64) as usize;
+            let mut st = oracle_state().lock().unwrap();
+            let framed = monitor_core::frame_chunk(&st.frame, chunk, loss, limit);
+            let lines_count = framed.lines.len();
+            let last_len = framed
+                .lines
+                .first()
+                .map(|l| jev_core::text::cp_length(&l.text))
+                .unwrap_or(0);
+            let has_last = !framed.lines.is_empty();
+            st.frame = framed.frame;
+            format!(
+                "{{\"linesCount\":{},\"hasLast\":{},\"lastLen\":{},\"partialLen\":{},\"clipped\":{}}}",
+                lines_count,
+                boolean(has_last),
+                last_len,
+                jev_core::text::cp_length(&st.frame.partial),
+                boolean(st.frame.clipped)
+            )
+        }
+        "monitor.cursorReset" => {
+            let mut st = oracle_state().lock().unwrap();
+            st.model = monitor_core::Model::default();
+            "{\"ok\":true}".to_string()
+        }
+        "monitor.cursorStep" => {
+            let line = str_field(req, "line");
+            let literal = str_field(req, "literal");
+            let batch_max = u64_field(req, "batchMax").unwrap_or(monitor_core::BATCH_MAX as u64) as usize;
+            let mut st = oracle_state().lock().unwrap();
+            let m = std::mem::take(&mut st.model);
+            let step = monitor_core::consume_line(line, m, literal, batch_max);
+            st.model = step.model;
+            let loss_outs = step
+                .outs
+                .iter()
+                .filter(|o| o.starts_with("{\"type\":\"monitor.loss\""))
+                .count();
+            format!(
+                "{{\"lossOuts\":{},\"last\":{},\"losses\":{},\"finished\":{}}}",
+                loss_outs,
+                st.model.last,
+                st.model.losses,
+                boolean(st.model.finished)
+            )
+        }
+        "jobs.ringReset" => {
+            let mut st = oracle_state().lock().unwrap();
+            st.ring = jobs_core::Ring::empty();
+            "{\"ok\":true}".to_string()
+        }
+        "jobs.ringEvent" => {
+            let kind = str_field(req, "kind");
+            let data = str_field(req, "data");
+            let mut st = oracle_state().lock().unwrap();
+            let ring = std::mem::replace(&mut st.ring, jobs_core::Ring::empty());
+            st.ring = jobs_core::event(ring, kind, data);
+            let seqs: Vec<String> = st
+                .ring
+                .newest
+                .iter()
+                .rev()
+                .map(|l| jobs_core::sequence(l).unwrap_or(0).to_string())
+                .collect();
+            format!(
+                "{{\"next\":{},\"kept\":{},\"seqs\":[{}]}}",
+                st.ring.next,
+                st.ring.newest.len(),
+                seqs.join(",")
+            )
+        }
+        "jobs.cadenceStep" => {
+            let p = jobs_core::Pending {
+                unsaved: bool_field(req, "unsaved"),
+                age: u64_field(req, "age").unwrap_or(jobs_core::SAVE_INTERVAL as u64) as u32,
+                quiet: u64_field(req, "quiet").unwrap_or(0) as u32,
+            };
+            let changed = bool_field(req, "changed");
+            let finished = bool_field(req, "finished");
+            let announced = bool_field(req, "announced");
+            let due = jobs_core::save_due(p, changed, finished);
+            let next = jobs_core::after_tick(p, changed, due);
+            let rest = jobs_core::rest_for(next, announced).unwrap_or(0);
+            format!(
+                "{{\"due\":{},\"unsaved\":{},\"age\":{},\"quiet\":{},\"rest\":{}}}",
+                boolean(due),
+                boolean(next.unsaved),
+                next.age,
+                next.quiet,
+                rest
+            )
+        }
+        "jobs.followLine" => {
+            let line = str_field(req, "line");
+            let cursor = u64_field(req, "cursor").unwrap_or(0) as u32;
+            let f = jobs_core::follow_line(line, cursor);
+            let losses = f
+                .outs
+                .iter()
+                .filter(|o| o.starts_with("{\"type\":\"follow.loss\""))
+                .count();
+            format!(
+                "{{\"cursor\":{},\"outsCount\":{},\"losses\":{}}}",
+                f.cursor,
+                f.outs.len(),
+                losses
+            )
+        }
+        "jobs.followDecision" => {
+            let finished = bool_field(req, "finished");
+            let expired = bool_field(req, "expired");
+            let d = match jobs_core::follow_decision(finished, expired) {
+                jobs_core::FollowDecision::Finished => "finished",
+                jobs_core::FollowDecision::Expired => "expired",
+                jobs_core::FollowDecision::Continue => "continue",
+            };
+            format!("{{\"d\":{}}}", quote(d))
+        }
+        "jobs.admit" => {
+            let closed = bool_field(req, "closed");
+            let total = u64_field(req, "total").unwrap_or(0) as usize;
+            let max = u64_field(req, "max").unwrap_or(0) as usize;
+            format!("{{\"ok\":{}}}", boolean(jobs_core::admit(closed, total, max)))
+        }
+        "jobs.classify" => {
+            let id = str_field(req, "id");
+            let meta_kind = str_field(req, "meta");
+            let receipt_kind = str_field(req, "receipt");
+            let ready_kind = str_field(req, "ready");
+            let session = bool_field(req, "session");
+            let sessions = bool_field(req, "sessions");
+            let m = jobs_core::meta("", "1", if session { "session" } else { "durable" }, false);
+            let make_res = |kind: &str, present: &str| match kind {
+                "unreadable" => Err(ErrInfo::new(1, "x")),
+                "empty" => Ok(String::new()),
+                _ => Ok(present.to_string()),
+            };
+            let p = jobs_core::classify(
+                id,
+                &make_res(meta_kind, &m),
+                &make_res(receipt_kind, "{\"state\":\"exited\",\"exitCode\":0}"),
+                &make_res(ready_kind, "ready"),
+                sessions,
+            );
+            let kind = match p {
+                jobs_core::Probe::Skip => "skip",
+                jobs_core::Probe::Lease(_) => "lease",
+                jobs_core::Probe::Known(_) => "known",
+            };
+            format!("{{\"p\":{}}}", quote(kind))
+        }
+        "jobs.labelChecked" => {
+            let text = str_field(req, "text");
+            format!("{{\"ok\":{}}}", boolean(jobs_core::label_checked(text).is_ok()))
+        }
+        "jobs.reachesWorker" => {
+            let argv = str_array_field(req, "argv");
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            format!("{{\"starts\":{}}}", boolean(jobs_core::reaches_worker(&refs)))
+        }
+        "jobs.hostMake" => {
+            let home = str_field(req, "home");
+            let max_jobs = u64_field(req, "maxJobs").unwrap_or(1024) as usize;
+            match with_home(home, || jev_fabric::store::make(max_jobs)) {
+                Ok(id) => format!("{{\"ok\":true,\"value\":{}}}", quote(&id)),
+                Err(e) => format!("{{\"ok\":false,\"code\":{}}}", e.code),
+            }
+        }
+        "jobs.hostEnqueue" => {
+            let home = str_field(req, "home");
+            let id = str_field(req, "id");
+            let text = str_field(req, "text");
+            let close = bool_field(req, "close");
+            let max = u64_field(req, "max").unwrap_or(jobs_core::QUEUE_MAX as u64) as usize;
+            match with_home(home, || jev_fabric::store::enqueue(id, text, close, max)) {
+                Ok(n) => format!("{{\"ok\":true,\"value\":{}}}", n),
+                Err(e) => format!("{{\"ok\":false,\"code\":{}}}", e.code),
+            }
+        }
+        "jobs.hostDequeue" => {
+            let home = str_field(req, "home");
+            let id = str_field(req, "id");
+            let max = u64_field(req, "max").unwrap_or(jobs_core::QUEUE_MAX as u64) as usize;
+            match with_home(home, || jev_fabric::store::dequeue(id, max)) {
+                Ok(raw) => {
+                    let q = jobs_core::taken_bytes(&raw);
+                    format!(
+                        "{{\"ok\":true,\"closed\":{},\"len\":{}}}",
+                        boolean(q.closed),
+                        q.bytes.len()
+                    )
+                }
+                Err(e) => format!("{{\"ok\":false,\"code\":{}}}", e.code),
             }
         }
         _ => format!("{{\"ok\":false,\"message\":{}}}", quote("unknown op")),

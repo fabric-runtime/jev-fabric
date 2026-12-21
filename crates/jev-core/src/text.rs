@@ -8,6 +8,13 @@ pub fn cp_length(s: &str) -> usize {
     s.chars().count()
 }
 
+pub fn cp_take(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 pub const fn utf8_width(code: u32) -> usize {
     1 + if code >= 128 { 1 } else { 0 }
         + if code >= 2048 { 1 } else { 0 }
