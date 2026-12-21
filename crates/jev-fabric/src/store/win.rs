@@ -84,15 +84,20 @@ fn is_leaf(s: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
 }
 
+static ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn random_hex() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id() as u128;
-    let tid = std::thread::current().id();
-    let mix = now ^ (pid << 64) ^ (format!("{:?}", tid).len() as u128);
-    let bytes = mix.to_le_bytes();
+    let seq = ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128;
+    let mut a = now ^ (pid << 64) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    a ^= a >> 33;
+    a = a.wrapping_mul(0xff51_afd7_ed55_8ccd_u128);
+    a ^= a >> 33;
+    let bytes = a.to_le_bytes();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(32);
     for b in bytes {
