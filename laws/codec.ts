@@ -1,27 +1,16 @@
 // The codec's machines: strict UTF-8 decoding, the textual scan that bounds
 // depth and work before parsing, the number grammar of the parser, the
 // encoder's fuel, and the wire's exact probability-mass tolerance. Each rule
-// is held to the real src/codec code, character by character or byte by
-// byte, and keeps the bug it rules out.
-//
-// What the Bend fixtures and the 0.8.1 safe-core ledger claimed of the codec:
-// strict scalar UTF-8 (no overlong forms, surrogates, values past U+10FFFF,
-// stray continuations), depth and work bounded before any AST exists,
-// numbers by the JSON grammar only, an encoder that fails rather than runs
-// without fuel, and exact (not floating) mass tolerance.
+// is held to the real Rust crates/jev-core/src/codec.rs and wire.rs code,
+// character by character or byte by byte, and keeps the bug it rules out.
 
 import {bool, nat, oneOf, rule, when} from 'gdp-wired'
-import * as Codec from '../src/codec/codec.ts'
-import type {Json} from '../src/codec/json.ts'
-import {jarr, jbool, jnull, jnum, jobj, jstr, parse, writeWithFuel} from '../src/codec/json.ts'
-import * as Wire from '../src/codec/wire.ts'
 import type {Entry} from './kit.ts'
 import {rand} from './kit.ts'
-import {RUST_LAWS, rustCall} from './rust-oracle.ts'
+import {rustCall} from './rust-oracle.ts'
 
 type Raw = Record<string, unknown>
-// A rule's compiled machine stepped beside the code: `step` gives the
-// request (or the params, first) and what the code's state is after it.
+
 function beside(
   r: {compiled(): any; encodeParams(p: any): any; encodeInput(i: any, p?: any): any; decode(s: any): Raw; name: string},
   trials: number,
@@ -56,7 +45,7 @@ function beside(
   return {checked}
 }
 
-// ---- Strict UTF-8 (Codec.utf8_with_error) ------------------------------------------
+// ---- Strict UTF-8 (Codec.decode_utf8) --------------------------------------
 
 type Utf8Bugs = {noMinimum?: boolean; surrogates?: boolean; strayAscii?: boolean}
 
@@ -114,31 +103,20 @@ const utf8Held = () => {
     for (let i = 0; i < 10 && !failure; i++) {
       const b = draw(3) === 0 ? draw(256) : interesting[draw(interesting.length)]!
       bytes.push(b)
-      if (RUST_LAWS) {
-        const real = rustCall<{ok: boolean; cps?: number[]; message?: string}>({op: 'codec.decodeUtf8', bytes})
-        const cps = real.ok ? real.cps! : []
-        const want: Raw = real.ok
-          ? {failed: false, rem: 0, count: cps.length, ...(cps.length ? {last: cps.at(-1)} : {})}
-          : real.message === 'truncated UTF-8'
-            ? {failed: false}
-            : {failed: true}
-        failure = step(null, {b}, want)
-      } else {
-        const real = Codec.decodeUtf8(bytes)
-        const cps = real.ok ? Array.from(real.value, (c) => c.codePointAt(0)!) : []
-        const want: Raw = real.ok
-          ? {failed: false, rem: 0, count: cps.length, ...(cps.length ? {last: cps.at(-1)} : {})}
-          : real.error.message === 'truncated UTF-8'
-            ? {failed: false}
-            : {failed: true}
-        failure = step(null, {b}, want)
-      }
+      const real = rustCall<{ok: boolean; cps?: number[]; message?: string}>({op: 'codec.decodeUtf8', bytes})
+      const cps = real.ok ? real.cps! : []
+      const want: Raw = real.ok
+        ? {failed: false, rem: 0, count: cps.length, ...(cps.length ? {last: cps.at(-1)} : {})}
+        : real.message === 'truncated UTF-8'
+          ? {failed: false}
+          : {failed: true}
+      failure = step(null, {b}, want)
     }
     return failure
   })
 }
 
-// ---- The textual scan (Codec.scan_step) ---------------------------------------------
+// ---- The textual scan (Codec.scan_step) ------------------------------------
 
 const CHARS = ['open', 'close', 'quote', 'slash', 'space', 'other'] as const
 const charOf: Record<(typeof CHARS)[number], string> = {open: '[', close: ']', quote: '"', slash: '\\', space: ' ', other: 'a'}
@@ -157,7 +135,7 @@ const scanRule = (bug: ScanBugs = {}) =>
     .step(({c, quoted, escaped, depth, work, failed, ends, underflow, D, W}) => {
       const outside = quoted.not()
       const nextDepth = when(outside.and(c.is('open')), depth.plus(1), when(outside.and(c.is('close')), depth.minus(1), depth))
-      const counted = (bug.countStrings ? c.is('space').not() : outside.and(c.is('space').not()))
+      const counted = bug.countStrings ? c.is('space').not() : outside.and(c.is('space').not())
       const nextWork = work.plus(when(counted, 1, 0))
       return {
         quoted: when(failed, quoted, when(quoted, ends.not(), c.is('quote'))),
@@ -183,21 +161,21 @@ const scanHeld = () =>
     const D = 1 + draw(4)
     const W = 2 + draw(10)
     let failure = step({D, W}, null, {depth: 0, work: 0, quoted: false, failed: false})
-    const s = Codec.newScan()
+    const s = {quoted: false, escaped: false, depth: 0, work: 0}
     let stopped = false
     for (let i = 0; i < 14 && !failure; i++) {
       const c = CHARS[draw(CHARS.length)]!
-      // A close at depth 0 wraps the real (U32) depth past every limit.
       if (!stopped) {
-        if (RUST_LAWS) {
-          const next = rustCall<Codec.Scan>({op: 'codec.scanStep', ...s, c: charOf[c].codePointAt(0)!, wide: false})
-          s.quoted = next.quoted
-          s.escaped = next.escaped
-          s.depth = next.depth
-          s.work = next.work
-        } else {
-          Codec.scanStep(s, charOf[c].codePointAt(0)!, false)
-        }
+        const next = rustCall<{quoted: boolean; escaped: boolean; depth: number; work: number}>({
+          op: 'codec.scanStep',
+          ...s,
+          c: charOf[c].codePointAt(0)!,
+          wide: false,
+        })
+        s.quoted = next.quoted
+        s.escaped = next.escaped
+        s.depth = next.depth
+        s.work = next.work
       }
       const over = s.depth > D || s.work > W
       failure = step(null, {c}, stopped || over ? {failed: true} : {quoted: s.quoted, escaped: s.escaped, depth: s.depth, work: s.work, failed: false})
@@ -206,7 +184,6 @@ const scanHeld = () =>
     return failure
   })
 
-// The real limit is depth 64: the rule's D, held at 64, against the real scan.
 const scanAt64Held = () =>
   beside(scan, 400, 43, (draw, step) => {
     let failure = step({D: 64, W: 32768}, null, {failed: false})
@@ -214,16 +191,14 @@ const scanAt64Held = () =>
     for (let i = 0; i < 80 && !failure; i++) {
       const c = draw(3) === 0 ? CHARS[draw(CHARS.length)]! : 'open'
       text += charOf[c]
-      const real = RUST_LAWS
-        ? rustCall<{ok: boolean}>({op: 'codec.scanText', text, bytes: 1 << 20, work: 32768, error: 'x'})
-        : Codec.scanText(text, 1 << 20, 32768, 'x')
+      const real = rustCall<{ok: boolean}>({op: 'codec.scanText', text, bytes: 1 << 20, work: 32768, error: 'x'})
       failure = step(null, {c}, {failed: !real.ok})
       if (!real.ok) break
     }
     return failure
   })
 
-// ---- The number grammar (the parser's number states) --------------------------------
+// ---- The number grammar ----------------------------------------------------
 
 const NS = ['minus', 'zero', 'int', 'dot', 'frac', 'e', 'esign', 'exp'] as const
 const NC = ['zero', 'digit', 'minus', 'plus', 'dot', 'e', 'end'] as const
@@ -253,7 +228,6 @@ const numberRule = (bug: {dotEnds?: boolean; zeroGoesOn?: boolean} = {}) =>
       const first = live.and(started.not())
       const go = live.and(started).and(cont)
       const stop = live.and(started).and(cont.not())
-      // The first character opens a number (a minus, a zero or another digit).
       const opened = when(c.is('minus'), st.of('minus'), when(c.is('zero'), st.of('zero'), st.of('int')))
       const moved = when(
         st.is('minus'),
@@ -282,8 +256,6 @@ const numberLaws = (r: typeof number) => ({
   steps: [r.stepLaw('a leading zero is never followed by a digit', (_b, a) => a.st.is('zero'), (b) => b.started.and(b.done.not()).and(b.failed.not()).and(b.st.is('zero')).and(b.digit))],
 })
 
-// The parser takes `[lex]` exactly when the rule consumes every character of
-// the lexeme and then ends the number at the bracket.
 function numberHeld(): {checked: number; failure?: string} {
   const draw = rand(53)
   const g = number.compiled()
@@ -302,20 +274,14 @@ function numberHeld(): {checked: number; failure?: string} {
     }
     const accepts = consumedAll && number.decode(s).done === true
     const lex = tokens.filter((x) => x !== 'end').map((x) => ncChar[x]).join('')
-    if (RUST_LAWS) {
-      const real = rustCall<{ok: boolean; firstNum?: string}>({op: 'codec.parse', text: `[${lex}]`})
-      if (real.ok !== accepts) return {checked: t, failure: `number: [${lex}] is ${real.ok ? 'accepted' : 'refused'} by the parser, ${accepts ? 'accepted' : 'refused'} by the rule`}
-      if (real.ok && real.firstNum !== lex) return {checked: t, failure: `number: [${lex}] parsed to something else`}
-    } else {
-      const real = parse(`[${lex}]`)
-      if (real.ok !== accepts) return {checked: t, failure: `number: [${lex}] is ${real.ok ? 'accepted' : 'refused'} by the parser, ${accepts ? 'accepted' : 'refused'} by the rule`}
-      if (real.ok && !(real.value.t === 'arr' && real.value.items[0]?.t === 'num' && real.value.items[0].lex === lex)) return {checked: t, failure: `number: [${lex}] parsed to something else`}
-    }
+    const real = rustCall<{ok: boolean; firstNum?: string}>({op: 'codec.parse', text: `[${lex}]`})
+    if (real.ok !== accepts) return {checked: t, failure: `number: [${lex}] is ${real.ok ? 'accepted' : 'refused'} by the parser, ${accepts ? 'accepted' : 'refused'} by the rule`}
+    if (real.ok && real.firstNum !== lex) return {checked: t, failure: `number: [${lex}] parsed to something else`}
   }
   return {checked: 4000}
 }
 
-// ---- The encoder's fuel (JSON.write_with_fuel) ---------------------------------------
+// ---- The encoder's fuel ----------------------------------------------------
 
 const fuelRule = (bug: {free?: boolean} = {}) =>
   rule('encoder fuel')
@@ -334,19 +300,23 @@ const fuelLaws = (r: typeof fuel) => ({
   steps: [r.stepLaw('a job with no fuel left fails the encoding', (_b, a) => a.failed, (b) => b.job.and(b.used.atLeast(b.fuel)))],
 })
 
-// The encoder's own count of jobs: a scalar 1, an array 3 + n + its items',
-// an object 3 + 2m + its values'.
-const jobsOf = (v: Json): number =>
-  v.t === 'arr' ? 3 + v.items.length + v.items.reduce((s, x) => s + jobsOf(x), 0) : v.t === 'obj' ? 3 + 2 * v.fields.length + v.fields.reduce((s, [, x]) => s + jobsOf(x), 0) : 1
+const jobsOf = (v: unknown): number => {
+  if (Array.isArray(v)) return 3 + v.length + v.reduce((s, x) => s + jobsOf(x), 0)
+  if (v !== null && typeof v === 'object') {
+    const vals = Object.values(v)
+    return 3 + 2 * vals.length + vals.reduce((s, x) => s + jobsOf(x), 0)
+  }
+  return 1
+}
 
-function randomJson(draw: (n: number) => number, depth: number): Json {
+function randomJson(draw: (n: number) => number, depth: number): unknown {
   const k = depth > 3 ? draw(4) : draw(6)
-  if (k === 0) return jnull()
-  if (k === 1) return jbool(draw(2) === 0)
-  if (k === 2) return jnum(['0', '-1.5e3', '12'][draw(3)]!)
-  if (k === 3) return jstr(['', 'a', '"\n'][draw(3)]!)
-  if (k === 4) return jarr(Array.from({length: draw(4)}, () => randomJson(draw, depth + 1)))
-  return jobj(Array.from({length: draw(4)}, (_, i) => [`k${i}`, randomJson(draw, depth + 1)] as [string, Json]))
+  if (k === 0) return null
+  if (k === 1) return draw(2) === 0
+  if (k === 2) return [0, -1500, 12][draw(3)]!
+  if (k === 3) return ['', 'a', '"\n'][draw(3)]!
+  if (k === 4) return Array.from({length: draw(4)}, () => randomJson(draw, depth + 1))
+  return Object.fromEntries(Array.from({length: draw(4)}, (_, i) => [`k${i}`, randomJson(draw, depth + 1)]))
 }
 
 const fuelHeld = () =>
@@ -361,26 +331,14 @@ const fuelHeld = () =>
     let s = g.init(fuel.encodeParams({fuel: f}))
     for (let i = 0; i < jobs; i++) s = g.step(fuel.encodeParams({fuel: f}), s, fuel.encodeInput({job: true}))
     const end = fuel.decode(s) as Raw
-    if (RUST_LAWS) {
-      const encoded = writeWithFuel(131072, v)
-      if (!encoded.ok) return `encoder fuel: seed encode failed`
-      const real = rustCall<{ok: boolean; value?: string; message?: string}>({op: 'codec.writeWithFuel', fuel: f, value: JSON.parse(encoded.value)})
-      if (real.ok === Boolean(end.failed)) return `encoder fuel: ${jobs} jobs with fuel ${f}: the writer ${real.ok ? 'wrote' : 'failed'}, the rule ${end.failed ? 'failed' : 'wrote'}`
-      if (!real.ok && real.message !== 'JSON encoding work limit') return `encoder fuel: ${real.message}`
-      if (real.ok && !rustCall<{ok: boolean}>({op: 'codec.parse', text: real.value!}).ok) return 'encoder fuel: output that does not parse back'
-      return undefined
-    }
-    const real = writeWithFuel(f, v)
+    const real = rustCall<{ok: boolean; value?: string; message?: string}>({op: 'codec.writeWithFuel', fuel: f, value: v})
     if (real.ok === Boolean(end.failed)) return `encoder fuel: ${jobs} jobs with fuel ${f}: the writer ${real.ok ? 'wrote' : 'failed'}, the rule ${end.failed ? 'failed' : 'wrote'}`
-    if (!real.ok && real.error.message !== 'JSON encoding work limit') return `encoder fuel: ${real.error.message}`
-    if (real.ok && !parse(real.value).ok) return 'encoder fuel: output that does not parse back'
+    if (!real.ok && real.message !== 'JSON encoding work limit') return `encoder fuel: ${real.message}`
+    if (real.ok && !rustCall<{ok: boolean}>({op: 'codec.parse', text: real.value!}).ok) return 'encoder fuel: output that does not parse back'
     return undefined
   })
 
-// ---- Exact mass tolerance (Wire.common) -------------------------------------------------
-//
-// Probabilities in millionths: a distribution is taken only when every
-// probability is at most 1 and their sum is within [0.98, 1.02], exactly.
+// ---- Exact mass tolerance --------------------------------------------------
 
 const massRule = (bug: {loose?: boolean} = {}) =>
   rule('probability mass')
@@ -426,23 +384,13 @@ const massHeld = () =>
       const request = JSON.stringify({state: {}, questions: {q: {type: 'choice', instructions: 'x', criteria: Object.fromEntries(keys.map((k) => [k, null]))}}})
       const probs = keys.map((k, j) => `"${k}":${lexOf(ps[j]!, draw)}`).join(',')
       const response = `{"model":"jev","answers":{"q":{"type":"choice","choice":"k0","confidence":1,"probabilities":{${probs}}}},"usage":{"input_tokens":0,"output_tokens":0}}`
-      const real = RUST_LAWS
-        ? (() => {
-            const r = rustCall<{ok: boolean; stage?: string; message?: string}>({op: 'wire.response', request, response})
-            if (!r.ok && r.stage === 'request') throw new Error(`mass: request ${r.message}`)
-            return r.ok ? {ok: true as const} : {ok: false as const, error: {message: r.message ?? ''}}
-          })()
-        : (() => {
-            const req = Wire.request(request)
-            if (!req.ok) throw new Error(`mass: request ${req.error.message}`)
-            return Wire.response(response, req.value)
-          })()
-      // Compare the rule's verdict for this request with the wire's.
+      const real = rustCall<{ok: boolean; stage?: string; message?: string}>({op: 'wire.response', request, response})
+      if (!real.ok && real.stage === 'request') throw new Error(`mass: request ${real.message}`)
       const g = mass.compiled()
       const ps0 = mass.encodeParams({unit: UNIT})
       const s = g.step(ps0, g.init(ps0), mass.encodeInput({P: ps}, {unit: UNIT}))
       const taken = (mass.decode(s) as Raw).taken === 1
-      if (taken !== real.ok) return `mass: ${JSON.stringify(ps)} is ${real.ok ? 'taken' : `refused (${real.error.message})`} by the wire, ${taken ? 'taken' : 'refused'} by the rule`
+      if (taken !== real.ok) return `mass: ${JSON.stringify(ps)} is ${real.ok ? 'taken' : `refused (${real.message})`} by the wire, ${taken ? 'taken' : 'refused'} by the rule`
     }
     return failure
   })

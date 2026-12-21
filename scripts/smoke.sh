@@ -17,12 +17,12 @@ if [ -n "${2:-}" ]; then
   "$bin" -- --version | grep -q "^${2#v}-native"
 fi
 "$bin" -- --help | grep -q 'usage: jev-fabric'
+"$bin" -- capabilities | grep -q '"protocol":2'
+"$bin" -- decision-providers | grep -q '"provider":"typesafe"'
 "$bin" -- exec /bin/echo ok | grep -q '"stdout":"ok\\u000a"'
 "$bin" exec /bin/echo ok | grep -q '"stdout":"ok\\u000a"'
 "$bin" -- validate examples/native/request.json >/dev/null
 id=$("$bin" -- start /bin/sh -c 'echo ready' | sed 's/.*"id":"\([0-9a-f]*\)".*/\1/')
 "$bin" -- wait "$id" | grep -q '"state":"exited"'
 printf '{"id":1,"op":"exec","argv":["/bin/echo","ok"]}\n' | "$bin" -- serve | grep -q '"id":1,"ok":true'
-# `run` with the Bun inside the executable and the library it carries.
-"$bin" -- run examples/native/pipeline.ts | grep -q 'HELLO JEV-FABRIC'
 "$bin" -- exec --cwd /tmp /bin/pwd | grep -q '"stdout":"/\(private/\)\{0,1\}tmp'

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to (re)build, e.g. v0.1.0
+        description: Existing tag to (re)build, e.g. v0.11.0
         required: true
 
 permissions:
@@ -14,9 +14,55 @@ permissions:
 
 jobs:
   build:
-    # Bun cross-compiles every platform from one Mac; the Mac is needed for
-    # lipo (darwin-universal) and the ad hoc signatures. See
-    # scripts/build-release.sh and package.json `build:<platform>`.
+    # Cross-compile all 6 targets with Prism Forge + cargo-portable on Linux,
+    # then assemble darwin-universal and ad-hoc sign on macOS.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+      - uses: messense/setup-cargo-portable@main
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+          prepare: "true"
+      - name: Install Prism Forge
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          fi
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: The tag matches package.json
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' package.json)
+          [ "${tag#v}" = "$version" ] || { echo "tag $tag but package.json $version" >&2; exit 1; }
+      - run: bun run typecheck
+      - run: cargo test --workspace
+      - run: bun run laws
+      - run: node scripts/build-rust.mjs --all-targets --audit
+      - run: |
+          set -eux
+          sh scripts/package-release.sh linux-x64 build/rust/linux-x64/jev-fabric
+          sh scripts/package-release.sh linux-arm64 build/rust/linux-arm64/jev-fabric
+          sh scripts/package-release.sh win32-x64 build/rust/win32-x64/jev-fabric.exe
+          sh scripts/package-release.sh win32-arm64 build/rust/win32-arm64/jev-fabric.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jev-fabric-raw
+          path: |
+            dist/jev-fabric-*.tar.gz
+            build/rust/darwin-arm64/jev-fabric
+            build/rust/darwin-x64/jev-fabric
+          if-no-files-found: error
+
+  macos-package:
+    needs: build
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,15 +71,26 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - name: The tag matches package.json
-        run: |
-          tag="${{ inputs.tag || github.ref_name }}"
-          version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' package.json)
-          [ "${tag#v}" = "$version" ] || { echo "tag $tag but package.json $version" >&2; exit 1; }
-      - run: bun run typecheck
-      - run: bun run laws
-      - run: sh scripts/build-release.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: jev-fabric-raw
+          path: .
+      - run: |
+          set -eux
+          chmod 755 build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric
+          mkdir -p build/rust/darwin-universal
+          lipo -create build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric \
+            -output build/rust/darwin-universal/jev-fabric
+          for b in build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric build/rust/darwin-universal/jev-fabric; do
+            codesign --force --sign - "$b"
+            codesign --verify --strict "$b"
+          done
+          sh scripts/package-release.sh darwin-arm64 build/rust/darwin-arm64/jev-fabric
+          sh scripts/package-release.sh darwin-x64 build/rust/darwin-x64/jev-fabric
+          sh scripts/package-release.sh darwin-universal build/rust/darwin-universal/jev-fabric
+          cd dist
+          shasum -a 256 jev-fabric-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: jev-fabric-dist
@@ -43,8 +100,7 @@ jobs:
           if-no-files-found: error
 
   smoke:
-    # Each archive runs on its own platform before anything is published.
-    needs: build
+    needs: macos-package
     strategy:
       fail-fast: true
       matrix:
@@ -57,6 +113,8 @@ jobs:
             archives: darwin-arm64 darwin-universal
           - runner: macos-15-intel
             archives: darwin-x64 darwin-universal
+          - runner: windows-latest
+            archives: win32-x64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -67,30 +125,26 @@ jobs:
           name: jev-fabric-dist
           path: dist
       - name: Smoke test each archive
+        shell: bash
         run: |
           set -eux
           tag="${{ inputs.tag || github.ref_name }}"
           for platform in ${{ matrix.archives }}; do
             rm -rf "$RUNNER_TEMP/x" && mkdir -p "$RUNNER_TEMP/x"
             tar -xzf "dist/jev-fabric-$platform.tar.gz" -C "$RUNNER_TEMP/x"
-            bin="$RUNNER_TEMP/x/jev-fabric/bin/jev-fabric"
             grep -q "^jev-fabric ${tag#v} for $platform" "$RUNNER_TEMP/x/jev-fabric/BUILD-PROVENANCE"
-            sh scripts/smoke.sh "$bin" "$tag"
-            case $platform in
-              linux-*)
-                # The newest glibc symbol the executable needs (Bun's: 2.17 today).
-                newest=$(readelf -V "$bin" | grep -o "GLIBC_[0-9.]*" | sed "s/GLIBC_//" | sort -uV | tail -1)
-                echo "newest glibc symbol: $newest"
-                [ "$(printf "%s\n2.28\n" "$newest" | sort -V | tail -1)" = "2.28" ]
-                ;;
-              darwin-*) codesign --verify --strict "$bin" ;;
-            esac
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              bin="$RUNNER_TEMP/x/jev-fabric/bin/jev-fabric.exe"
+              "$bin" -- --version | grep -q "^${tag#v}-native"
+              "$bin" -- capabilities | grep -q '"protocol":2'
+            else
+              bin="$RUNNER_TEMP/x/jev-fabric/bin/jev-fabric"
+              sh scripts/smoke.sh "$bin" "$tag"
+              if [ "$RUNNER_OS" = "macOS" ]; then
+                codesign --verify --strict "$bin"
+              fi
+            fi
           done
-      - name: install.sh picks this platform's archive
-        run: |
-          set -eux
-          JEV_FABRIC_ARCHIVE_DIR="$PWD/dist" JEV_FABRIC_PREFIX="$RUNNER_TEMP/prefix" sh install.sh
-          sh scripts/smoke.sh "$RUNNER_TEMP/prefix/bin/jev-fabric" "${{ inputs.tag || github.ref_name }}"
 
   publish:
     needs: smoke
@@ -124,11 +178,6 @@ jobs:
           fi
 
   npm:
-    # Per-platform packages carry the executable (darwin-universal, linux-x64,
-    # linux-arm64); `jev-fabric` carries the launcher, binaryPath(), the
-    # clients and the TypeScript library for Bun. Publishing uses npm trusted
-    # publishing: each package trusts this repo's release.yml, and npm trades
-    # the job's OIDC token for a short-lived one, so no NPM_TOKEN secret exists.
     needs: smoke
     runs-on: ubuntu-latest
     permissions:
@@ -141,7 +190,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # Trusted publishing needs npm 11.5.1 or later.
       - run: npm install -g npm@^11.5.1
       - uses: actions/download-artifact@v4
         with:
@@ -156,9 +204,7 @@ jobs:
       - name: Publish to npm
         run: |
           set -eu
-          # Platform packages first, so `jev-fabric` never points at a missing version.
           for pass in platform main; do
-            # ./ keeps npm from reading npm-out/x.tgz as a GitHub user/repo shorthand.
             for tarball in ./npm-out/*.tgz; do
               spec=$(tar -xzOf "$tarball" package/package.json | node -p 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); p.name+"@"+p.version')
               case "$pass:${spec%@*}" in platform:jev-fabric|main:jev-fabric-*) continue ;; esac

@@ -1,6 +1,7 @@
-// Every law of jev-fabric's pure core, proven with gdp-wired, each with the
-// bug it rules out refused and its rule held to the real code. `bun run laws`
-// prints the table and ALL LAWS PROVEN only when every row holds.
+// Every law of jev-fabric's pure Rust core (`crates/jev-core`), proven with
+// gdp-wired, each with the bug it rules out refused and its rule held to the
+// real Rust code via `libjev_oracle`. `bun run laws` prints the table and
+// ALL LAWS PROVEN only when every row holds.
 //
 // Each laws/<area>.ts exports `entries: Entry[]`; this picks them all up.
 
@@ -9,14 +10,10 @@ import {fileURLToPath} from 'node:url'
 import type {Entry, Row} from './kit.ts'
 import {run} from './kit.ts'
 
-const RUST_PORTED = new Set(['time.ts', 'store.ts', 'codec.ts', 'spool.ts', 'monitor.ts', 'jobs.ts', 'serve.ts', 'jev.ts', 'decision.ts'])
-
 export async function allRows(): Promise<Row[]> {
   const dir = fileURLToPath(new URL('.', import.meta.url))
-  const rustOnly = process.env.JEV_LAWS_TARGET === 'rust'
   const files = readdirSync(dir)
     .filter((f) => f.endsWith('.ts') && !['kit.ts', 'run.ts', 'rust-oracle.ts'].includes(f))
-    .filter((f) => !rustOnly || RUST_PORTED.has(f))
     .sort()
   const entries: Entry[] = []
   for (const f of files) entries.push(...((await import(`./${f}`)).entries as Entry[]))

@@ -1,12 +1,13 @@
 // Shared harness for the black-box conformance suite. Every test drives the
-// binary named by JEV_FABRIC_BIN (default: the 0.8.1 oracle) through its CLI or
-// its `serve` JSONL protocol, with a private store under `.tmp/conformance-*`.
+// binary named by JEV_FABRIC_BIN (default: build/rust/jev-fabric) through its
+// CLI or its `serve` JSONL protocol, with a private store under `.tmp/conformance-*`.
 import { expect } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 export const REPO = resolve(import.meta.dir, '../..');
-export const BIN = resolve(REPO, process.env.JEV_FABRIC_BIN ?? '.tmp/oracle-0.8.1/jev-fabric');
+const DEFAULT_BIN = process.platform === 'win32' ? 'build/rust/jev-fabric.exe' : 'build/rust/jev-fabric';
+export const BIN = resolve(REPO, process.env.JEV_FABRIC_BIN ?? DEFAULT_BIN);
 export const OTHER_BIN = process.env.JEV_FABRIC_OTHER_BIN ? resolve(REPO, process.env.JEV_FABRIC_OTHER_BIN) : undefined;
 /**
  * Whether the binary under test is the 0.8.1 Bend build (its `--version` names

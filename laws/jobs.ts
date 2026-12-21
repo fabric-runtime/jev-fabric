@@ -1,117 +1,96 @@
-// Durable jobs (src/jobs/core.ts, the job parts of native/tests/
-// policy-proofs.bend and the Jobs.bend ledger): the worker's event ring keeps
-// the 64 newest events under sequence numbers never reused; its save cadence
-// publishes a pending change within one interval, and its rests between
-// ticks never hold a pending change back (and only an announced job, never
-// a polling worker, rests until rung); follow never prints an
-// event twice and discloses gaps; a terminal receipt finishes a follow; the
-// interactive input queue refuses every write once ended and anything past
-// its bound, keeps arrival order and drains empty; `list` never probes the
-// lease of a job still starting and leaves out what it cannot read; a
-// rejected label is never stored. Held to the real functions, and the queue
-// to the real host's locked queue files.
+// Durable jobs (crates/jev-core/src/jobs.rs and crates/jev-fabric/src/store/):
+// the worker's event ring keeps the 64 newest events under sequence numbers
+// never reused; its save cadence publishes a pending change within one
+// interval, and its rests between ticks never hold a pending change back;
+// follow never prints an event twice and discloses gaps; a terminal receipt
+// finishes a follow; the interactive input queue refuses every write once
+// ended and anything past its bound, keeps arrival order and drains empty;
+// `list` never probes the lease of a job still starting and leaves out what
+// it cannot read; a rejected label is never stored. Held to the real Rust
+// functions, and the queue to the real Rust host's locked queue files.
 
 import {rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {bool, fun, min, nat, oneOf, rule, when} from 'gdp-wired'
-import * as Core from '../src/jobs/core.ts'
-import * as Host from '../src/store/host.ts'
-import * as L from '../src/sys/libc.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {mapsHold, rand} from './kit.ts'
-import {RUST_LAWS, rustCall} from './rust-oracle.ts'
+import {rustCall} from './rust-oracle.ts'
 
-// ---------------------------------------------------------------------------
-// The event ring (Core.event): one event a step.
+const RING_SIZE = 64
+const SAVE_INTERVAL = 4
+const TICK_MS = 25
+const REST_MAX_MS = 100
+const QUIET_MAX = 2
+const QUEUE_MAX = 1_048_576
+const LABEL_MAX = 120
+const WORKER_ARG_MAX = 4096
+const EPIPE = 32
+const ENOSPC = 28
+
+const printable = (c: number) => c >= 32 && c !== 127 && (c < 128 || c > 159) && c !== 8232 && c !== 8233
 
 const ringRule = (sloppy = false) =>
   rule('event ring')
     .inputs({tick: nat})
     .state({next: 1, kept: 0})
-    .step(({next, kept}) => ({next: next.plus(1), kept: sloppy ? kept.plus(1) : when(kept.lt(Core.ringSize), kept.plus(1), kept)}))
+    .step(({next, kept}) => ({next: next.plus(1), kept: sloppy ? kept.plus(1) : when(kept.lt(RING_SIZE), kept.plus(1), kept)}))
 const ringLaws = (r: ReturnType<typeof ringRule>) => ({
   laws: [
-    r.law('at most 64 events are retained', ({kept}) => kept.atMost(Core.ringSize)),
+    r.law('at most 64 events are retained', ({kept}) => kept.atMost(RING_SIZE)),
     r.law('only events made are retained', ({kept, next}) => kept.plus(1).atMost(next)),
   ],
   steps: [r.stepLaw('a sequence number is never reused: the next one only grows', ({next}, after) => after.next.eq(next.plus(1)))],
 })
 const ring = ringRule()
-// The real ring beside the rule; its retained sequences must also be the newest, contiguous.
 const ringHeld = (): Agreement =>
   mapsHold(ring, 200, 0, (s) => {
     s.init({})
-    if (RUST_LAWS) {
-      rustCall({op: 'jobs.ringReset'})
-      for (let i = 0; i < 150; i++) {
-        const res = rustCall<{next: number; kept: number; seqs: number[]}>({op: 'jobs.ringEvent', kind: 'x', data: '{}'})
-        const failure = s.step({tick: 0}, {next: res.next, kept: res.kept}, {})
-        if (failure) return failure
-        if (res.seqs.some((n, j) => n !== res.next - res.seqs.length + j)) return `retained sequences ${res.seqs.join(',')} are not the newest`
-      }
-      return undefined
-    }
-    let real: Core.Ring = {next: 1, newest: []}
+    rustCall({op: 'jobs.ringReset'})
     for (let i = 0; i < 150; i++) {
-      real = Core.event(real, 'x', '{}')
-      const failure = s.step({tick: 0}, {next: real.next, kept: real.newest.length}, {})
+      const res = rustCall<{next: number; kept: number; seqs: number[]}>({op: 'jobs.ringEvent', kind: 'x', data: '{}'})
+      const failure = s.step({tick: 0}, {next: res.next, kept: res.kept}, {})
       if (failure) return failure
-      const seqs = real.newest.map((l) => Core.sequence(l)!).reverse()
-      if (seqs.some((n, j) => n !== real.next - seqs.length + j)) return `retained sequences ${seqs.join(',')} are not the newest`
+      if (res.seqs.some((n, j) => n !== res.next - res.seqs.length + j)) return `retained sequences ${res.seqs.join(',')} are not the newest`
     }
     return undefined
   })
-
-// ---------------------------------------------------------------------------
-// The save cadence (Core.saveDue, Core.afterTick) and the rest after each
-// tick (Core.restFor, Core.restMs): each tick may change the ring and may be
-// the finishing one. Ticks are at least Core.tickMs apart, and a pending
-// change never waits behind a longer rest, so the tick-counted cadence is a
-// bound in time: a change is saved within (saveInterval - 1) * tickMs of the
-// tick that saw it. A job whose every reason to look again is announced
-// (`announced`: serve's in-process session children, whose output, result
-// and stop ring the observer) rests until rung once it is quiet with nothing
-// unsaved; `rest` 0 stands for that. A worker process, which polls its stop
-// marker and owner, never does.
 
 type CadenceBug = 'late' | 'idle' | 'deaf'
 const UNTIL_RUNG = 0
 const cadenceRule = (bug?: CadenceBug) =>
   rule('save cadence')
     .inputs({changed: bool, finished: bool, announced: bool})
-    .state({unsaved: bool.from(false), age: Core.saveInterval, saved: bool.from(false), quiet: 0, rest: Core.tickMs})
-    .flags(({unsaved, changed, finished, age}) => ({due: unsaved.or(changed).and(finished.not()).and(bug === 'late' ? age.gt(Core.saveInterval) : age.atLeast(Core.saveInterval))}))
+    .state({unsaved: bool.from(false), age: SAVE_INTERVAL, saved: bool.from(false), quiet: 0, rest: TICK_MS})
+    .flags(({unsaved, changed, finished, age}) => ({due: unsaved.or(changed).and(finished.not()).and(bug === 'late' ? age.gt(SAVE_INTERVAL) : age.atLeast(SAVE_INTERVAL))}))
     .step(({unsaved, changed, announced, age, quiet, due}) => {
       const pending = unsaved.or(changed).and(due.not())
-      const still = when(changed, 0, min(quiet.plus(1), Core.quietMax))
-      // The bug backs off while a change waits to be saved.
+      const still = when(changed, 0, min(quiet.plus(1), QUIET_MAX))
       const short = bug === 'idle' ? still.eq(0) : pending.or(still.eq(0))
-      // The deaf bug rests until rung though nothing announces a stop.
-      const rung = (bug === 'deaf' ? announced.or(announced.not()) : announced).and(pending.not()).and(still.eq(Core.quietMax))
+      const rung = (bug === 'deaf' ? announced.or(announced.not()) : announced).and(pending.not()).and(still.eq(QUIET_MAX))
       return {
         unsaved: pending,
-        age: when(due, 1, min(age.plus(1), Core.saveInterval)),
+        age: when(due, 1, min(age.plus(1), SAVE_INTERVAL)),
         saved: due,
         quiet: still,
-        rest: when(rung, UNTIL_RUNG, when(short, Core.tickMs, when(still.eq(1), 2 * Core.tickMs, Core.restMaxMs))),
+        rest: when(rung, UNTIL_RUNG, when(short, TICK_MS, when(still.eq(1), 2 * TICK_MS, REST_MAX_MS))),
       }
     })
 const cadenceLaws = (r: ReturnType<typeof cadenceRule>) => ({
   laws: [
-    r.law('the ticks since the last save are counted up to one interval', ({age}) => age.atLeast(1).and(age.atMost(Core.saveInterval))),
-    r.law('a timed rest is one tick (25 ms) at least and 100 ms at most', ({rest}) => rest.eq(UNTIL_RUNG).or(rest.atLeast(Core.tickMs).and(rest.atMost(Core.restMaxMs)))),
-    r.law('a change waiting to be saved rests only one tick, so it is on disk within 75 ms', ({unsaved, rest}) => unsaved.implies(rest.eq(Core.tickMs))),
-    r.law('only a quiet job rests until rung', ({rest, quiet}) => rest.eq(UNTIL_RUNG).implies(quiet.eq(Core.quietMax))),
+    r.law('the ticks since the last save are counted up to one interval', ({age}) => age.atLeast(1).and(age.atMost(SAVE_INTERVAL))),
+    r.law('a timed rest is one tick (25 ms) at least and 100 ms at most', ({rest}) => rest.eq(UNTIL_RUNG).or(rest.atLeast(TICK_MS).and(rest.atMost(REST_MAX_MS)))),
+    r.law('a change waiting to be saved rests only one tick, so it is on disk within 75 ms', ({unsaved, rest}) => unsaved.implies(rest.eq(TICK_MS))),
+    r.law('only a quiet job rests until rung', ({rest, quiet}) => rest.eq(UNTIL_RUNG).implies(quiet.eq(QUIET_MAX))),
   ],
   steps: [
     r.stepLaw(
       'a pending change one interval old is saved on the next tick that does not finish',
       (_, after) => after.saved.and(after.unsaved.not()).and(after.age.eq(1)),
-      ({unsaved, changed, finished, age}) => unsaved.or(changed).and(finished.not()).and(age.atLeast(Core.saveInterval)),
+      ({unsaved, changed, finished, age}) => unsaved.or(changed).and(finished.not()).and(age.atLeast(SAVE_INTERVAL)),
     ),
-    r.stepLaw('saves come at most once an interval', ({age}, after) => after.saved.implies(age.atLeast(Core.saveInterval))),
+    r.stepLaw('saves come at most once an interval', ({age}, after) => after.saved.implies(age.atLeast(SAVE_INTERVAL))),
     r.stepLaw('a change is never forgotten unsaved', ({changed}, after) => changed.implies(after.saved.or(after.unsaved))),
-    r.stepLaw('a tick that saw output rests one tick: output keeps the 25 ms cadence', ({changed}, after) => changed.implies(after.rest.eq(Core.tickMs))),
+    r.stepLaw('a tick that saw output rests one tick: output keeps the 25 ms cadence', ({changed}, after) => changed.implies(after.rest.eq(TICK_MS))),
     r.stepLaw(
       'a worker that polls its stop marker and owner never rests until rung: a stop is seen within 100 ms',
       (_, after) => after.rest.gt(UNTIL_RUNG),
@@ -123,68 +102,48 @@ const cadence = cadenceRule()
 const cadenceHeld = () =>
   cadence.compare(
     {
-      init: () => ({unsaved: false as boolean, age: Core.saveInterval as number, saved: false as boolean, quiet: 0 as number, rest: Core.tickMs as number}),
+      init: () => ({unsaved: false as boolean, age: SAVE_INTERVAL as number, saved: false as boolean, quiet: 0 as number, rest: TICK_MS as number}),
       step: (_, st, {changed, finished, announced}) => {
-        if (RUST_LAWS) {
-          const r = rustCall<{due: boolean; unsaved: boolean; age: number; quiet: number; rest: number}>({
-            op: 'jobs.cadenceStep',
-            unsaved: st.unsaved,
-            age: st.age,
-            quiet: st.quiet,
-            changed,
-            finished,
-            announced,
-          })
-          return {unsaved: r.unsaved, age: r.age, saved: r.due, quiet: r.quiet, rest: r.rest}
-        }
-        const p = {unsaved: st.unsaved as boolean, age: st.age as number, quiet: st.quiet as number}
-        const due = Core.saveDue(p, changed, finished)
-        const next = Core.afterTick(p, changed, due)
-        return {unsaved: next.unsaved, age: next.age, saved: due, quiet: next.quiet, rest: Core.restFor(next, announced) ?? UNTIL_RUNG}
+        const r = rustCall<{due: boolean; unsaved: boolean; age: number; quiet: number; rest: number}>({
+          op: 'jobs.cadenceStep',
+          unsaved: st.unsaved,
+          age: st.age,
+          quiet: st.quiet,
+          changed,
+          finished,
+          announced,
+        })
+        return {unsaved: r.unsaved, age: r.age, saved: r.due, quiet: r.quiet, rest: r.rest}
       },
     },
     {trials: 500, depth: 24},
   )
 
-// Long random tick sequences, the real cadence beside the compiled rule.
 function cadenceRuns(): Agreement {
   const r = rand(47)
   return mapsHold(cadence, 300, 0, (s) => {
     s.init({})
-    let p: Core.Pending = Core.firstPending
-    // A run is a worker process's (polled) or an in-process session child's (announced) throughout.
+    let p = {unsaved: false, age: SAVE_INTERVAL, quiet: 0}
     const announced = r(2) === 0
     for (let i = 0; i < 40; i++) {
       const changed = r(3) === 0
       const finished = r(10) === 0
-      if (RUST_LAWS) {
-        const step = rustCall<{due: boolean; unsaved: boolean; age: number; quiet: number; rest: number}>({
-          op: 'jobs.cadenceStep',
-          unsaved: p.unsaved,
-          age: p.age,
-          quiet: p.quiet,
-          changed,
-          finished,
-          announced,
-        })
-        p = {unsaved: step.unsaved, age: step.age, quiet: step.quiet}
-        const failure = s.step({changed, finished, announced}, {unsaved: p.unsaved ? 1 : 0, age: p.age, saved: step.due ? 1 : 0, quiet: p.quiet, rest: step.rest}, {})
-        if (failure) return failure
-      } else {
-        const due = Core.saveDue(p, changed, finished)
-        p = Core.afterTick(p, changed, due)
-        const rest = Core.restFor(p, announced) ?? UNTIL_RUNG
-        const failure = s.step({changed, finished, announced}, {unsaved: p.unsaved ? 1 : 0, age: p.age, saved: due ? 1 : 0, quiet: p.quiet, rest}, {})
-        if (failure) return failure
-      }
+      const step = rustCall<{due: boolean; unsaved: boolean; age: number; quiet: number; rest: number}>({
+        op: 'jobs.cadenceStep',
+        unsaved: p.unsaved,
+        age: p.age,
+        quiet: p.quiet,
+        changed,
+        finished,
+        announced,
+      })
+      p = {unsaved: step.unsaved, age: step.age, quiet: step.quiet}
+      const failure = s.step({changed, finished, announced}, {unsaved: p.unsaved ? 1 : 0, age: p.age, saved: step.due ? 1 : 0, quiet: p.quiet, rest: step.rest}, {})
+      if (failure) return failure
     }
     return undefined
   })
 }
-
-// ---------------------------------------------------------------------------
-// follow (Core.followLine): one retained line a step, with a sequence (`has`)
-// or not, from a cursor.
 
 const followRule = (sloppy = false) =>
   rule('follow cursor')
@@ -212,17 +171,12 @@ const followHeld = () =>
     {
       init: ({after}) => ({cursor: after, printed: 0, losses: 0}),
       step: (_, st, {has, next}) => {
-        if (RUST_LAWS) {
-          const f = rustCall<{cursor: number; outsCount: number; losses: number}>({
-            op: 'jobs.followLine',
-            line: has ? line(next) : 'not an event',
-            cursor: st.cursor,
-          })
-          return {cursor: f.cursor, printed: (st.printed as number) + f.outsCount - f.losses, losses: (st.losses as number) + f.losses}
-        }
-        const f = Core.followLine(has ? line(next) : 'not an event', st.cursor as number)
-        const losses = f.outs.filter((o) => o.startsWith('{"type":"follow.loss"')).length
-        return {cursor: f.cursor, printed: (st.printed as number) + f.outs.length - losses, losses: (st.losses as number) + losses}
+        const f = rustCall<{cursor: number; outsCount: number; losses: number}>({
+          op: 'jobs.followLine',
+          line: has ? line(next) : 'not an event',
+          cursor: st.cursor,
+        })
+        return {cursor: f.cursor, printed: (st.printed as number) + f.outsCount - f.losses, losses: (st.losses as number) + f.losses}
       },
     },
     {trials: 500, depth: 16, bound: 20, params: (r) => ({after: r(10)})},
@@ -241,15 +195,9 @@ const endLaws = (f: ReturnType<typeof endFun>) => [
 ]
 const endHeld = () =>
   endFun().compare(({finished, expired}) => {
-    const d = RUST_LAWS
-      ? rustCall<{d: string}>({op: 'jobs.followDecision', finished, expired}).d
-      : Core.followDecision(finished, expired)
+    const d = rustCall<{d: string}>({op: 'jobs.followDecision', finished, expired}).d
     return {finish: d === 'finished', timeout: d === 'expired'}
   })
-
-// ---------------------------------------------------------------------------
-// The interactive input queue: writes (`close` writes then ends input), and
-// the worker's drain. `start` is where the last admitted write landed.
 
 const queueRule = (sloppy = false) =>
   rule('input queue')
@@ -285,19 +233,16 @@ const admitLaws = (f: ReturnType<typeof admitFun>) => [
 ]
 const admitHeld = () =>
   admitFun().compare(
-    ({closed, total, max}) => ({
-      ok: RUST_LAWS ? rustCall<{ok: boolean}>({op: 'jobs.admit', closed, total, max}).ok : Core.admit(closed, total, max),
-    }),
+    ({closed, total, max}) => ({ok: rustCall<{ok: boolean}>({op: 'jobs.admit', closed, total, max}).ok}),
     {
       trials: 4000,
       draw: (r) => {
-        const max = r(3) === 0 ? Core.queueMax : r(100)
+        const max = r(3) === 0 ? QUEUE_MAX : r(100)
         return {closed: r(2) === 0, total: Math.max(0, max + r(5) - 2), max}
       },
     },
   )
 
-// The real host: enqueue and dequeue on a real job directory's locked queue files.
 function queueHostHeld(): Agreement {
   const base = join(import.meta.dir, '..', '.tmp', `laws-queue-${process.pid}`)
   const saved = process.env.JEV_FABRIC_HOME
@@ -308,10 +253,8 @@ function queueHostHeld(): Agreement {
     return mapsHold(queue, 40, 0, (s) => {
       const max = 1 + r(40)
       s.init({max})
-      const made = RUST_LAWS
-        ? rustCall<{ok: boolean; value?: string; code?: number}>({op: 'jobs.hostMake', home: base, maxJobs: 1024})
-        : Host.make(1024)
-      if (!made.ok) return `make: ${'error' in made ? made.error.code : made.code}`
+      const made = rustCall<{ok: boolean; value?: string; code?: number}>({op: 'jobs.hostMake', home: base, maxJobs: 1024})
+      if (!made.ok) return `make: ${made.code}`
       const id = made.value!
       let real = {pending: 0, closed: false, start: 0}
       trial++
@@ -319,39 +262,26 @@ function queueHostHeld(): Agreement {
         const op = (['write', 'write', 'close', 'drain'] as const)[r(4)]!
         const bytes = op === 'drain' ? 0 : r(12)
         if (op === 'drain') {
-          if (RUST_LAWS) {
-            const got = rustCall<{ok: boolean; closed?: boolean; len?: number; code?: number}>({
-              op: 'jobs.hostDequeue',
-              home: base,
-              id,
-              max: Core.queueMax,
-            })
-            if (!got.ok) return `dequeue: ${got.code}`
-            if (got.closed !== real.closed || got.len !== real.pending) return `dequeue gave ${JSON.stringify(got)} with ${real.pending} pending`
-          } else {
-            const got = Host.dequeue(id, Core.queueMax)
-            if (!got.ok) return `dequeue: ${got.error.code}`
-            const q = Core.taken(got.value)
-            if (q.closed !== real.closed || q.text.length !== real.pending) return `dequeue gave ${JSON.stringify(got.value)} with ${real.pending} pending`
-          }
+          const got = rustCall<{ok: boolean; closed?: boolean; len?: number; code?: number}>({
+            op: 'jobs.hostDequeue',
+            home: base,
+            id,
+            max: QUEUE_MAX,
+          })
+          if (!got.ok) return `dequeue: ${got.code}`
+          if (got.closed !== real.closed || got.len !== real.pending) return `dequeue gave ${JSON.stringify(got)} with ${real.pending} pending`
           real = {...real, pending: 0}
         } else {
-          if (RUST_LAWS) {
-            const got = rustCall<{ok: boolean; value?: number; code?: number}>({
-              op: 'jobs.hostEnqueue',
-              home: base,
-              id,
-              text: 'x'.repeat(bytes),
-              close: op === 'close',
-              max,
-            })
-            if (got.ok) real = {pending: Number(got.value), closed: real.closed || op === 'close', start: Number(got.value) - bytes}
-            else if (got.code !== (real.closed ? L.E.EPIPE : L.E.ENOSPC)) return `enqueue failed with ${got.code}`
-          } else {
-            const got = Host.enqueue(id, 'x'.repeat(bytes), op === 'close', max)
-            if (got.ok) real = {pending: Number(got.value), closed: real.closed || op === 'close', start: Number(got.value) - bytes}
-            else if (got.error.code !== (real.closed ? L.E.EPIPE : L.E.ENOSPC)) return `enqueue failed with ${got.error.code}`
-          }
+          const got = rustCall<{ok: boolean; value?: number; code?: number}>({
+            op: 'jobs.hostEnqueue',
+            home: base,
+            id,
+            text: 'x'.repeat(bytes),
+            close: op === 'close',
+            max,
+          })
+          if (got.ok) real = {pending: Number(got.value), closed: real.closed || op === 'close', start: Number(got.value) - bytes}
+          else if (got.code !== (real.closed ? EPIPE : ENOSPC)) return `enqueue failed with ${got.code}`
         }
         const failure = s.step({op, bytes}, {pending: real.pending, closed: real.closed ? 1 : 0, start: real.start}, {})
         if (failure) return `${failure} (trial ${trial})`
@@ -364,9 +294,6 @@ function queueHostHeld(): Agreement {
     rmSync(base, {recursive: true, force: true})
   }
 }
-
-// ---------------------------------------------------------------------------
-// `list` (Core.classify): what one directory's three files allow.
 
 const READ = ['unreadable', 'empty', 'present'] as const
 const classifyFun = (sloppy = false) =>
@@ -387,60 +314,45 @@ const classifyLaws = (f: ReturnType<typeof classifyFun>) => [
   f.law('a terminal receipt is reported without a probe', ({receipt}) => [receipt.is('present')], ({lease}) => lease.not()),
 ]
 const classifyHeld = () => {
-  const bad = {ok: false as const, error: {code: 1, message: 'x'}}
-  const text = (kind: (typeof READ)[number], present: string) => (kind === 'unreadable' ? bad : {ok: true as const, value: kind === 'empty' ? '' : present})
   const a = classifyFun().compare(({meta, receipt, ready, session, sessions}) => {
-    if (RUST_LAWS) {
-      const p = rustCall<{p: string}>({op: 'jobs.classify', id: 'a'.repeat(32), meta, receipt, ready, session, sessions}).p
-      return {skip: p === 'skip', lease: p === 'lease', known: p === 'known'}
-    }
-    const m = Core.meta('', '1', session ? 'session' : 'durable', false)
-    const p = Core.classify('a'.repeat(32), text(meta, m), text(receipt, '{"state":"exited","exitCode":0}'), text(ready, 'ready'), sessions)
-    return {skip: p.p === 'skip', lease: p.p === 'lease', known: p.p === 'known'}
+    const p = rustCall<{p: string}>({op: 'jobs.classify', id: 'a'.repeat(32), meta, receipt, ready, session, sessions}).p
+    return {skip: p === 'skip', lease: p === 'lease', known: p === 'known'}
   })
   return {...a, exhaustive: true}
 }
 
-// ---------------------------------------------------------------------------
-// Labels (Core.labelChecked).
-
 const labelFun = (sloppy = false) =>
   fun('label')
     .inputs({length: nat, printable: bool})
-    .returns(({length, printable}) => ({ok: length.atLeast(1).and(length.atMost(sloppy ? Core.labelMax + 1 : Core.labelMax)).and(printable)}))
+    .returns(({length, printable}) => ({ok: length.atLeast(1).and(length.atMost(sloppy ? LABEL_MAX + 1 : LABEL_MAX)).and(printable)}))
 const labelLaws = (f: ReturnType<typeof labelFun>) => [
   f.law('rejected_label_is_never_stored: an unprintable one', ({printable}) => [printable.not()], ({ok}) => ok.not()),
-  f.law('nor one past 120 characters, nor an empty one', ({length}) => [length.gt(Core.labelMax).or(length.eq(0))], ({ok}) => ok.not()),
+  f.law('nor one past 120 characters, nor an empty one', ({length}) => [length.gt(LABEL_MAX).or(length.eq(0))], ({ok}) => ok.not()),
 ]
 function labelHeld(): Agreement {
   const r = rand(61)
-  const chars = ['a', 'é', '🙂', ' ', '\t', '\n', '\u007f', '\u0085', ' ', ' ', 'Z', ' ']
+  const chars = ['a', 'é', '🙂', ' ', '\t', '\n', '\u007f', '\u0085', '\u2028', '\u2029', 'Z', '\u00a0']
   let checked = 0
   for (let t = 0; t < 4000; t++) {
     const n = [0, 1, 119, 120, 121, r(130)][r(6)]!
     const text = Array.from({length: n}, () => (r(8) === 0 ? chars[r(chars.length)] : chars[r(2)])).join('')
     const codes = [...text].map((c) => c.codePointAt(0)!)
-    const want = labelFun().run({length: codes.length, printable: codes.every(Core.printable)})
-    const gotOk = RUST_LAWS ? rustCall<{ok: boolean}>({op: 'jobs.labelChecked', text}).ok : Core.labelChecked(text).ok
+    const want = labelFun().run({length: codes.length, printable: codes.every(printable)})
+    const gotOk = rustCall<{ok: boolean}>({op: 'jobs.labelChecked', text}).ok
     if (gotOk !== want.ok) return {checked, failure: `labelChecked(${JSON.stringify(text)})`}
     checked++
   }
   return {checked}
 }
 
-// ---------------------------------------------------------------------------
-// Which session children start (Core.reachesWorker): 0.8.1 passed a session
-// child's command in its worker's argv, whose every entry the supervisor
-// bounds; serve's in-process supervision refuses exactly what that refused.
-
 const reachFun = (sloppy = false) =>
   fun('session child reaches its worker')
     .inputs({longest: nat, nul: bool})
-    .returns(({longest, nul}) => ({starts: longest.atMost(sloppy ? Core.workerArgMax + 1 : Core.workerArgMax).and(nul.not())}))
+    .returns(({longest, nul}) => ({starts: longest.atMost(sloppy ? WORKER_ARG_MAX + 1 : WORKER_ARG_MAX).and(nul.not())}))
 const reachLaws = (f: ReturnType<typeof reachFun>) => [
-  f.law('a command with an entry past 4096 bytes never starts', ({longest}) => [longest.gt(Core.workerArgMax)], ({starts}) => starts.not()),
+  f.law('a command with an entry past 4096 bytes never starts', ({longest}) => [longest.gt(WORKER_ARG_MAX)], ({starts}) => starts.not()),
   f.law('nor one with a NUL in an entry', ({nul}) => [nul], ({starts}) => starts.not()),
-  f.law('every other command starts', ({longest, nul}) => [longest.atMost(Core.workerArgMax), nul.not()], ({starts}) => starts),
+  f.law('every other command starts', ({longest, nul}) => [longest.atMost(WORKER_ARG_MAX), nul.not()], ({starts}) => starts),
 ]
 function reachHeld(): Agreement {
   const r = rand(67)
@@ -455,7 +367,7 @@ function reachHeld(): Agreement {
     })
     const longest = Math.max(...argv.map((a) => Buffer.byteLength(a)))
     const want = reachFun().run({longest, nul: argv.some((a) => a.includes('\0'))})
-    const got = RUST_LAWS ? rustCall<{starts: boolean}>({op: 'jobs.reachesWorker', argv}).starts : Core.reachesWorker(argv)
+    const got = rustCall<{starts: boolean}>({op: 'jobs.reachesWorker', argv}).starts
     if (got !== want.starts) return {checked, failure: `reachesWorker of entries ${argv.map((a) => Buffer.byteLength(a)).join(',')}`}
     checked++
   }

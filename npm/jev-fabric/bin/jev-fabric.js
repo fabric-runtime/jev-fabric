@@ -10,7 +10,7 @@ if (!binary) {
   const name = platformPackage();
   process.stderr.write(
     `jev-fabric: no prebuilt executable for ${process.platform}-${process.arch}` +
-      (name ? ` (optional dependency ${name} is not installed)` : " (macOS and Linux only)") +
+      (name ? ` (optional dependency ${name} is not installed)` : " (macOS, Linux, and Windows x64/arm64)") +
       ". See https://github.com/fabric-runtime/jev-fabric#install-it-yourself\n",
   );
   process.exit(1);

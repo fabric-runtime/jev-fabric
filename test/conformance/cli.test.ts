@@ -3,7 +3,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BEND_RUN, FEATURES, Fixture, JOB_USAGE, expectOut, run, script, vary } from './harness.ts';
+import { FEATURES, Fixture, JOB_USAGE, expectOut, run, script, vary } from './harness.ts';
 
 const fx = new Fixture('cli');
 afterAll(() => fx.cleanup());
@@ -18,7 +18,7 @@ describe.concurrent('cli', () => {
       version: vary.text(/^\d+\.\d+\.\d+-native$/),
       protocol: 2,
       store: 1,
-      platform: vary.text(/^(darwin|linux)-(arm64|x64)$/),
+      platform: vary.text(/^(darwin|linux|win32)-(arm64|x64)$/),
       features: vary.where('the 0.8.1 features, in order, then only additions',
         v => Array.isArray(v) && FEATURES.every((f, i) => v[i] === f)),
     }]);
@@ -46,7 +46,7 @@ describe.concurrent('cli', () => {
     const s = fx.store();
     const r = await s.run(['--help']);
     expect(r.code).toBe(0);
-    for (const verb of ['exec', 'run', 'validate', 'jev', 'decide', 'validate-decision', 'resolve-decision',
+    for (const verb of ['exec', 'validate', 'jev', 'decide', 'validate-decision', 'resolve-decision',
       'decision-providers', 'start', 'status', 'list', 'events', 'follow', 'watch', 'wait', 'stop', 'serve',
       'capabilities', 'update', '--timeout-ms', '--label', '--cwd', '--stdin',
       'JEV_FABRIC_TIMEOUT_MS', 'JEV_FABRIC_JEV_TIMEOUT_MS', 'JEV_FABRIC_WAIT_MS', 'JEV_FABRIC_WATCH_MS']) {
@@ -94,56 +94,15 @@ describe.concurrent('cli', () => {
     }
   });
 
-  test('run fails on bad arguments before compiling anything', async () => {
+  test('run is cleanly removed in the native Rust binary with exit 2 pointing to serve clients', async () => {
     const s = fx.store();
-    // 0.8.1 compiled Bend sources; later builds run .ts/.js programs with their
-    // embedded Bun and send a .bend source to the migration guide. Every check
-    // before the program path is the same in both, in the same order.
-    const program = BEND_RUN
-      ? 'run requires 1..3600000 ms and a .bend source path (not an option)'
-      : 'run requires 1..3600000 ms and a .ts or .js program path (not an option)';
-    const cases: [string[], number, string][] = [
-      [['run'], 2, 'command or file is required'],
-      [['run', '0', 'x.bend'], 2, 'timeout must be an integer within the operation limit'],
-      [['run', '--timeout-ms', '0', 'x.bend'], 2, 'timeout must be an integer within the operation limit'],
-      [['run', '--timeout-ms', '3600001', 'x.bend'], 2, 'timeout must be an integer within the operation limit'],
-      [['run', '--timeout-ms', 'oops', 'x.bend'], 2, 'timeout must be an integer within the operation limit'],
-      [['run', '--timeout-ms'], 2, '--timeout-ms requires milliseconds'],
-      [['run', '2000', '--evil.bend'], 2, program],
-      [['run', '2000', '--evil.ts'], 2, program],
-      [['run', '2000', BEND_RUN ? 'file.ts' : 'file.txt'], 2, program],
-      [['run', '--stdin', 'x.bend'], 2, '--stdin is supported once, for exec only'],
-      [['run', '--label', 'x', 'x.bend'], 2, '--label is supported for start only'],
-      [['run', '--cwd', '/', 'x.bend'], 2, '--cwd is supported for exec and start only'],
-      [['run', '--input', 'pipe', 'x.bend'], 2, '--input is supported for start only'],
-      [['run', '--timeout-ms', '1000', '--timeout-ms', '1000', 'x.bend'], 2, 'specify the timeout only once'],
-      ...(BEND_RUN ? [] : [
-        [['run', '2000', 'x.bend'], 2, 'run executes TypeScript or JavaScript programs; Bend programs are no longer supported (see docs/bend-to-typescript.md)'],
-      ] as [string[], number, string][]),
-    ];
-    const actual = [];
-    for (const [args] of cases) {
-      const r = await s.run(args, { env: { JEV_FABRIC_TIMEOUT_MS: '1000' } });
-      actual.push([args, r.code, r.err.trim(), r.out]);
+    for (const args of [['run'], ['run', 'examples/native/pipeline.ts'], ['run', '--timeout-ms', '1000', 'x.ts']]) {
+      const r = await s.run(args);
+      expect(r.code).toBe(2);
+      expect(r.out).toBe('');
+      expect(r.err).toContain('run has been removed');
+      expect(r.err).toContain('serve');
     }
-    expect(actual).toEqual(cases.map(([args, code, err]) => [args, code, err, '']));
-    // A malformed work default stops run before compiling, like every work verb.
-    const bad = await s.run(['run', 'x.bend'], { env: { JEV_FABRIC_TIMEOUT_MS: 'invalid' } });
-    expect([bad.code, bad.err.trim()]).toEqual([2, 'timeout must be an integer within the operation limit']);
-  });
-
-  test.skipIf(BEND_RUN)('run executes a TypeScript program: a missing one is a failed receipt (exit 1)', async () => {
-    const s = fx.store();
-    const missing = join(fx.root, 'missing-program.ts');
-    const r = await s.run(['run', '--timeout-ms', '20000', missing]);
-    expect([r.code, r.err]).toEqual([1, 'native program did not complete successfully\n']);
-    const receipt = JSON.parse(r.out);
-    // Bun's own message names the missing module; the rest is exact.
-    expect(receipt.stderr).toContain(missing);
-    expectOut(r.out, [{
-      schemaVersion: 1, state: 'failed', exitCode: 1, timedOut: false, cancelled: false, stdout: '',
-      stderr: receipt.stderr, truncated: { stdout: false, stderr: false },
-    }]);
   });
 
   test('update shows and runs the curl installer, relaying its output and exit status', async () => {

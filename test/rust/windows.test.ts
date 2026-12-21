@@ -167,4 +167,143 @@ describe('rust windows vertical slice', () => {
     const r = await runBin(['__probe-http-init']);
     expect([r.code, r.err]).toEqual([0, '']);
   });
+
+  test('decision-providers and resolve-decision work offline on Windows', async () => {
+    const prov = await runBin(['decision-providers']);
+    expect([prov.code, prov.err]).toEqual([0, '']);
+    const list = JSON.parse(prov.out);
+    expect(Array.isArray(list.providers)).toBe(true);
+    expect(list.providers.some((p: any) => p.provider === 'gemini')).toBe(true);
+
+    const reqPath = join(ROOT, 'decision-req.json');
+    writeFileSync(reqPath, JSON.stringify({
+      state: { tests: 'passed' },
+      questions: { healthy: { type: 'boolean', instructions: 'Did the tests pass?' } },
+    }));
+    const res = await runBin(['resolve-decision', '--provider', 'gemini', reqPath]);
+    expect([res.code, res.err]).toEqual([0, '']);
+    const resolved = JSON.parse(res.out);
+    expect(resolved.provider).toBe('gemini');
+    expect(resolved.api).toBe('gemini-decisions');
+  });
+
+  test('durable jobs (start, status, wait, events, read, interactive write/close-input, stop) work on Windows', async () => {
+    const home = freshHome();
+    const env = { JEV_FABRIC_HOME: home };
+
+    // Quick durable job
+    const startRes = await runBin(
+      ['start', '--label', 'win-job', process.execPath, '-e', "console.log('hello-job')"],
+      { env },
+    );
+    expect([startRes.code, startRes.err]).toEqual([0, '']);
+    const { id } = JSON.parse(startRes.out);
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
+
+    const waitRes = await runBin(['wait', '--timeout-ms', '10000', id], { env });
+    expect([waitRes.code, waitRes.err]).toEqual([0, '']);
+    const rec = JSON.parse(waitRes.out);
+    expect(rec.state).toBe('exited');
+    expect(rec.exitCode).toBe(0);
+    expect(rec.label).toBe('win-job');
+    expect(rec.stdout).toContain('hello-job');
+
+    const readRes = await runBin(['read', id, 'stdout', '0'], { env });
+    expect([readRes.code, readRes.err]).toEqual([0, '']);
+    expect(JSON.parse(readRes.out).text).toContain('hello-job');
+
+    // Interactive durable job with pipe stdin
+    const pipeStart = await runBin(
+      [
+        'start',
+        '--input',
+        'pipe',
+        process.execPath,
+        '-e',
+        'const fs=require("fs"); process.stdout.write("GOT:" + fs.readFileSync(0,"utf8"));',
+      ],
+      { env },
+    );
+    expect([pipeStart.code, pipeStart.err]).toEqual([0, '']);
+    const pipeId = JSON.parse(pipeStart.out).id;
+
+    const wr = await runBin(['write', pipeId, '--', 'ping-win'], { env });
+    expect([wr.code, wr.err]).toEqual([0, '']);
+    const cl = await runBin(['close-input', pipeId], { env });
+    expect([cl.code, cl.err]).toEqual([0, '']);
+
+    const pipeWait = await runBin(['wait', '--timeout-ms', '10000', pipeId], { env });
+    expect([pipeWait.code, pipeWait.err]).toEqual([0, '']);
+    expect(JSON.parse(pipeWait.out).stdout).toBe('GOT:ping-win');
+  });
+
+  test('serve JSONL protocol and in-process session children work on Windows', async () => {
+    const home = freshHome();
+    const proc = Bun.spawn([BIN, '--', 'serve', '--timeout-ms', '30000'], {
+      env: { ...process.env, JEV_FABRIC_HOME: home },
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const nextJson = async () => {
+      for (;;) {
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          return JSON.parse(line);
+        }
+        const { value, done } = await reader.read();
+        if (done) return undefined;
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+    const send = (obj: Record<string, unknown>) => {
+      proc.stdin.write(JSON.stringify(obj) + '\n');
+      proc.stdin.flush();
+    };
+
+    const banner = await nextJson();
+    expect(banner?.ready?.protocol).toBe(2);
+    expect(banner?.ready?.platform).toMatch(/^win32-(arm64|x64)$/);
+
+    send({ id: 1, op: 'decisionProviders' });
+    const provResp = await nextJson();
+    expect(provResp).toMatchObject({ id: 1, ok: true });
+
+    send({
+      id: 2,
+      op: 'spawn',
+      argv: [
+        process.execPath,
+        '-e',
+        'process.stdin.on("data", d => process.stdout.write("ECHO:" + d.toString()));',
+      ],
+    });
+    const spawned = await nextJson();
+    expect(spawned?.ok).toBe(true);
+    const sid = spawned.result.id;
+    expect(sid).toMatch(/^s-[0-9a-f]{32}$/);
+
+    send({ id: 3, op: 'write', job: sid, text: 'hello-serve\n' });
+    const wrote = await nextJson();
+    expect(wrote).toMatchObject({ id: 3, ok: true });
+
+    send({ id: 4, op: 'read', job: sid, stream: 'stdout', offset: 0, waitMs: 5000 });
+    const rd = await nextJson();
+    expect(rd?.ok).toBe(true);
+    expect(rd.result.text).toContain('ECHO:hello-serve');
+
+    send({ id: 5, op: 'stop', job: sid });
+    const stopped = await nextJson();
+    expect(stopped?.ok).toBe(true);
+
+    proc.stdin.end();
+    const code = await proc.exited;
+    expect(code).toBe(0);
+  });
 });

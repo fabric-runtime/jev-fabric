@@ -1,36 +1,22 @@
-// The Jev client: its one budget, its cached credential, the order of its
-// checks (validation before credentials, a reservation before dispatch, a
-// deadline before dispatch), complete answer validation and no retries; and
-// the budget's small decisions (Core.reserve, account, settle, after). Each
-// rule or decision is held to the real code: the client rule beside the very
-// walk Jev.evaluate drives (Policy.evaluation), answered from a script.
-//
-// Ported from native/tests/proofs.bend and the Jev, budget, HTTP and
-// credential laws of native/tests/policy-proofs.bend.
+// The Jev client (crates/jev-core/src/{jev_client,jev_core,jev_http}.rs):
+// its one budget, its cached credential, the order of its checks (validation
+// before credentials, a reservation before dispatch, a deadline before
+// dispatch), complete answer validation and no retries; and the budget's
+// small decisions (reserve, account, settle, after). Each rule or decision is
+// held to the real Rust code.
 
 import {bool, fun, nat, oneOf, rule, when} from 'gdp-wired'
-import type {Result} from '../src/codec/result.ts'
-import * as Core from '../src/jev/core.ts'
-import * as CredentialCore from '../src/jev/credential-core.ts'
-import * as HttpCore from '../src/jev/http-core.ts'
-import * as Policy from '../src/jev/jev-core.ts'
 import type {Entry} from './kit.ts'
 import {rand} from './kit.ts'
-import {RUST_LAWS, rustCall} from './rust-oracle.ts'
+import {rustCall} from './rust-oracle.ts'
 
-// ---- The client over a run of evaluations ---------------------------------------
-//
-// One request is one evaluation. What it brings:
-//   op      'invalid' (the request or its model fails validation) or 'send'
-//   cred    whether the credential command (run only when no key is cached)
-//           gives a valid key
-//   late    whether the timer ran out while the credential resolved
-//   reply   what the dispatch answers: a typed reply ('ok', with `input` and
-//           `output` reported tokens), a non-2xx status or a transport
-//           failure ('http'), or a reply that fails validation ('bad')
-// The state is the budget (remaining calls, evaluations, reported tokens),
-// whether a key is cached, how often the credential command ran and how many
-// requests went out.
+const visible = (s: string) => {
+  for (let i = 0; i < s.length; i++) {
+    const n = s.charCodeAt(i)
+    if (n < 33 || n > 126) return false
+  }
+  return true
+}
 
 type Bugs = {refund?: boolean; retry?: boolean; ignoreTokens?: boolean; credFirst?: boolean; spendLate?: boolean; refetch?: boolean; acceptBad?: boolean}
 
@@ -41,8 +27,6 @@ const clientRule = (bug: Bugs = {}) =>
     .state({remaining: ({calls}) => calls, evaluations: 0, tokens: 0, cached: bool.from(false), runs: 0, sent: 0, accepted: 0})
     .flags(({op, cred, late, reply, input, output, remaining, tokens, cached, limit}) => {
       const reserved = op.is('send').and(remaining.gt(0)).and(bug.ignoreTokens ? remaining.gt(0) : tokens.lt(limit))
-      // The credential is resolved only once a call is reserved (or, with the
-      // bug, as soon as the request is valid).
       const resolving = bug.credFirst ? op.is('send') : reserved
       const keyed = cached.or(cred)
       const go = reserved.and(keyed).and(bug.spendLate ? late.or(late.not()) : late.not())
@@ -84,60 +68,31 @@ const clientLaws = (r: typeof client) => ({
   ],
 })
 
-// The walk Jev.evaluate drives, answered from the request, beside the rule.
 const KEY = 'SYNTHETIC_NOT_A_SECRET'
-const noulRequest = JSON.stringify({state: {}, questions: {q: {type: 'noul', instructions: 'x'}}})
-const replyText = (input: number, output: number) => JSON.stringify({model: 'jev', answers: {q: {type: 'noul', noul: 0.5}}, usage: {input_tokens: input, output_tokens: output}})
-const settings: Policy.Settings = {endpoint: 'https://example.invalid/', model: 'jev-latest', command: '["cred"]', timeout: 1000}
 
 type Req = {op: 'invalid' | 'send'; cred: boolean; late: boolean; reply: 'ok' | 'http' | 'bad'; input: number; output: number}
 type Seen = {runs: number; sent: number; accepted: number}
+type ClientState = {remaining: number; evaluations: number; tokens: number; limit: number; key: string}
 
-function walk(c: Policy.Client, q: Req, seen: Seen): Policy.Client {
-  if (RUST_LAWS) {
-    const res = rustCall<{remaining: number; evaluations: number; tokens: number; limit: number; key: string; runs: number; sent: number; accepted: number}>({
-      op: 'jev.walk',
-      remaining: c.budget.remaining,
-      evaluations: c.budget.evaluations,
-      tokens: c.budget.tokens,
-      limit: c.budget.limit,
-      key: c.key,
-      reqOp: q.op,
-      cred: q.cred,
-      late: q.late,
-      reply: q.reply,
-      input: q.input,
-      output: q.output,
-    })
-    seen.runs += res.runs
-    seen.sent += res.sent
-    seen.accepted += res.accepted
-    return Policy.client(settings, {remaining: res.remaining, evaluations: res.evaluations, tokens: res.tokens, limit: res.limit}, res.key)
-  }
-  const w = Policy.evaluation(c, q.op === 'invalid' ? '{"state":{}}' : noulRequest)
-  let clock = 0
-  let step = w.next()
-  while (!step.done) {
-    const e = step.value
-    let answer: unknown
-    if (e.k === 'now') answer = clock += q.late ? 1000 : 1
-    else if (e.k === 'credential') {
-      // Credentials.resolve: a cached key is checked; else the command runs.
-      if (e.key !== '') answer = CredentialCore.check(e.key)
-      else {
-        seen.runs++
-        answer = q.cred ? CredentialCore.check(`${KEY}\n`) : CredentialCore.captured({ok: true, value: {code: 1, flags: 0, stdout: new Uint8Array()}})
-      }
-    } else {
-      seen.sent++
-      const text = q.reply === 'ok' ? replyText(q.input, q.output) : '{"model":"jev"}'
-      answer = q.reply === 'http' ? HttpCore.pooledStatus(500, new Uint8Array()) : HttpCore.pooledStatus(200, new TextEncoder().encode(text))
-    }
-    step = w.next(answer)
-  }
-  const [next, result] = step.value
-  if (result.ok) seen.accepted++
-  return next
+function walk(c: ClientState, q: Req, seen: Seen): ClientState {
+  const res = rustCall<{remaining: number; evaluations: number; tokens: number; limit: number; key: string; runs: number; sent: number; accepted: number}>({
+    op: 'jev.walk',
+    remaining: c.remaining,
+    evaluations: c.evaluations,
+    tokens: c.tokens,
+    limit: c.limit,
+    key: c.key,
+    reqOp: q.op,
+    cred: q.cred,
+    late: q.late,
+    reply: q.reply,
+    input: q.input,
+    output: q.output,
+  })
+  seen.runs += res.runs
+  seen.sent += res.sent
+  seen.accepted += res.accepted
+  return {remaining: res.remaining, evaluations: res.evaluations, tokens: res.tokens, limit: res.limit, key: res.key}
 }
 
 type Raw = Record<string, unknown>
@@ -176,9 +131,9 @@ const clientHeld = () =>
   beside(client, 500, (draw, step) => {
     const calls = draw(4)
     const limit = draw(3) === 0 ? 0 : draw(30)
-    let c = Policy.client(settings, Core.budget(calls, limit), '')
+    let c: ClientState = {remaining: calls, evaluations: 0, tokens: 0, limit, key: ''}
     const seen: Seen = {runs: 0, sent: 0, accepted: 0}
-    const state = () => ({remaining: c.budget.remaining, evaluations: c.budget.evaluations, tokens: c.budget.tokens, cached: c.key !== '', ...seen})
+    const state = () => ({remaining: c.remaining, evaluations: c.evaluations, tokens: c.tokens, cached: c.key !== '', ...seen})
     let failure = step({calls, limit}, null, state())
     for (let i = 0; i < 10 && !failure; i++) {
       const q: Req = {
@@ -194,8 +149,6 @@ const clientHeld = () =>
     }
     return failure
   })
-
-// ---- Core's decisions (proofs.bend, policy-proofs.bend) -------------------------
 
 const reserveFun = (bug: {ignoreZero?: boolean; ignoreTokens?: boolean} = {}) =>
   fun('reserve')
@@ -217,18 +170,14 @@ const reserveHeld = () => {
       for (let tokens = 0; tokens < 6; tokens++)
         for (let limit = 0; limit < 6; limit++) {
           const want = reserve.run({remaining, evaluations, tokens, limit}) as {ok: boolean; remaining: number; evaluations: number}
-          const got = RUST_LAWS
-            ? (() => {
-                const r = rustCall<{ok: boolean; remaining?: number; evaluations?: number; tokens?: number; limit?: number}>({
-                  op: 'jev.reserve',
-                  remaining,
-                  evaluations,
-                  tokens,
-                  limit,
-                })
-                return r.ok ? {remaining: r.remaining!, evaluations: r.evaluations!, tokens: r.tokens!, limit: r.limit!} : null
-              })()
-            : Core.reserve({remaining, evaluations, tokens, limit})
+          const r = rustCall<{ok: boolean; remaining?: number; evaluations?: number; tokens?: number; limit?: number}>({
+            op: 'jev.reserve',
+            remaining,
+            evaluations,
+            tokens,
+            limit,
+          })
+          const got = r.ok ? {remaining: r.remaining!, evaluations: r.evaluations!, tokens: r.tokens!, limit: r.limit!} : null
           const same = want.ok ? got !== null && got.remaining === want.remaining && got.evaluations === want.evaluations && got.tokens === tokens && got.limit === limit : got === null
           if (!same) return {checked: n, failure: `reserve(${remaining}, ${evaluations}, ${tokens}, ${limit}): ${JSON.stringify(got)} vs ${JSON.stringify(want)}`}
           n++
@@ -245,11 +194,9 @@ const accountLaw = (f: typeof account) => f.law('accounting_never_refunds_a_call
 const accountHeld = () => {
   const r = rand(7)
   for (let t = 0; t < 2000; t++) {
-    const b: Core.Budget = {remaining: r(10), evaluations: r(10), tokens: r(1000), limit: r(1000)}
+    const b = {remaining: r(10), evaluations: r(10), tokens: r(1000), limit: r(1000)}
     const reported = r(1000)
-    const got = RUST_LAWS
-      ? rustCall<Core.Budget>({op: 'jev.account', ...b, reported})
-      : Core.account(b, reported)
+    const got = rustCall<{remaining: number; evaluations: number; tokens: number; limit: number}>({op: 'jev.account', ...b, reported})
     const want = account.run({remaining: b.remaining, tokens: b.tokens, reported}) as {remaining: number; tokens: number}
     if (got.remaining !== want.remaining || got.tokens !== want.tokens || got.evaluations !== b.evaluations || got.limit !== b.limit) return {checked: t, failure: `account(${JSON.stringify(b)}, ${reported})`}
   }
@@ -274,9 +221,7 @@ const settleHeld = () => {
   for (const state of STATES)
     for (const result of STATES) {
       const want = (settle.run({state, result}) as {next: string}).next
-      const got = RUST_LAWS
-        ? rustCall<{next: string}>({op: 'jev.settle', state, result}).next
-        : Core.settle(state, result)
+      const got = rustCall<{next: string}>({op: 'jev.settle', state, result}).next
       if (got !== want) return {checked: n, failure: `settle(${state}, ${result}): ${got} vs ${want}`}
       n++
     }
@@ -302,20 +247,13 @@ const afterHeld = () => {
   let n = 0
   for (const receipt of RECEIPTS) {
     const want = after.run({receipt}) as Record<string, boolean>
-    const got = RUST_LAWS
-      ? rustCall<{next: string}>({op: 'jev.after', receipt}).next
-      : Core.after(receipt)
+    const got = rustCall<{next: string}>({op: 'jev.after', receipt}).next
     const name = Object.entries(want).find(([, v]) => v)?.[0]
     if (got !== name || Object.values(want).filter(Boolean).length !== 1) return {checked: n, failure: `after(${receipt}): ${got} vs ${JSON.stringify(want)}`}
     n++
   }
   return {checked: n, exhaustive: true}
 }
-
-// ---- What may be sent (HttpCore.valid / request) ---------------------------------
-//
-// A request reaches a transport only when every check passes; a rejected one
-// is the fixed configuration error, with no request and nothing of the key.
 
 const sendFun = (sloppy = false) =>
   fun('https request')
@@ -342,7 +280,6 @@ const sendHeld = () => {
     const key = pick(['', 'k', 'a b', 'x\ny', 'k'.repeat(16384), 'k'.repeat(16385), KEY])
     const body = pick(['{}', '[]', '{\u0000}', `{${' '.repeat(1048575)}`, `{${' '.repeat(1048576)}`, ''])
     const timeout = pick([0, 1, 1000, 3600000, 3600001])
-    const visible = (s: string) => HttpCore.visible(s)
     const want = (send.run({
       https: url.startsWith('https://'),
       urlVisible: visible(url),
@@ -354,67 +291,45 @@ const sendHeld = () => {
       bodyLen: body.length,
       timeout,
     }) as {sent: boolean}).sent
-    const got = RUST_LAWS
-      ? (() => {
-          const r = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'jev.httpRequest', url, key, body, timeout})
-          return r.ok ? {ok: true as const} : {ok: false as const, error: {code: r.code!, message: r.message!}}
-        })()
-      : HttpCore.request(url, key, body, timeout)
+    const got = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'jev.httpRequest', url, key, body, timeout})
     if (got.ok !== want) return {checked: t, failure: `request(${url.slice(0, 20)}, key ${key.length}, body ${body.length}, ${timeout})`}
-    if (!got.ok && (got.error.message !== 'Invalid HTTPS request configuration' || got.error.message.includes(key || '\u0001'))) return {checked: t, failure: 'a rejected request names more than the fixed error'}
+    if (!got.ok && (got.message !== 'Invalid HTTPS request configuration' || got.message.includes(key || '\u0001'))) return {checked: t, failure: 'a rejected request names more than the fixed error'}
   }
   return {checked: 3000}
 }
 
-// A rejected credential is the fixed error; the key never appears in it.
 const credentialHeld = () => {
   const r = rand(19)
   const samples = [' ', 'a b', 'x\ny', '', '\u0000', 'é', 'k'.repeat(16385)]
   for (let t = 0; t < 500; t++) {
     const raw = `${samples[r(samples.length)]}${KEY.slice(0, r(KEY.length))}`
-    const got = RUST_LAWS
-      ? (() => {
-          const r = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'jev.credCheck', raw})
-          return r.ok ? {ok: true as const} : {ok: false as const, error: {code: r.code!, message: r.message!}}
-        })()
-      : CredentialCore.check(raw)
+    const got = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'jev.credCheck', raw})
     const trimmed = raw.trim()
-    const ok = trimmed.length > 0 && trimmed.length <= 16384 && HttpCore.visible(trimmed)
+    const ok = trimmed.length > 0 && trimmed.length <= 16384 && visible(trimmed)
     if (got.ok !== ok) return {checked: t, failure: `check(${JSON.stringify(raw.slice(0, 20))})`}
-    if (!got.ok && (got.error.code !== 1 || got.error.message !== 'Invalid private credential')) return {checked: t, failure: 'rejected credential message'}
+    if (!got.ok && (got.code !== 1 || got.message !== 'Invalid private credential')) return {checked: t, failure: 'rejected credential message'}
   }
   return {checked: 500}
 }
 
-// A failed transport (any flag, any exit) gives no bytes.
 const transportHeld = () => {
   const r = rand(23)
   for (let t = 0; t < 500; t++) {
     const code = r(3)
     const flags = r(2) === 0 ? 0 : 1 << r(4)
-    const gotOk = RUST_LAWS
-      ? rustCall<{ok: boolean}>({op: 'jev.httpCaptured', code, flags, stdout: '{}\n200'}).ok
-      : HttpCore.captured({ok: true, value: {code, flags, stdout: new TextEncoder().encode('{}\n200')}}).ok
+    const gotOk = rustCall<{ok: boolean}>({op: 'jev.httpCaptured', code, flags, stdout: '{}\n200'}).ok
     if (gotOk !== (code === 0 && flags === 0)) return {checked: t, failure: `captured(${code}, ${flags})`}
   }
   return {checked: 500}
 }
 
-// The walk validates the request before anything else, with the codec.
 const validationFirstHeld = () => {
   const bad = ['', '{', '{"state":{}}', JSON.stringify({state: {}, questions: {}}), '[]', 'x'.repeat(10)]
   let n = 0
   for (const text of bad) {
-    if (RUST_LAWS) {
-      const r = rustCall<{done: boolean; ok: boolean}>({op: 'jev.validationFirst', text})
-      if (!r.done) return {checked: n, failure: `an invalid request (${text}) reached an effect`}
-      if (r.ok) return {checked: n, failure: 'accepted'}
-    } else {
-      const w = Policy.evaluation(Policy.client(settings, Core.budget(1, 10), ''), text)
-      const first = w.next()
-      if (!first.done) return {checked: n, failure: `an invalid request (${text}) reached ${first.value.k}`}
-      if (first.value[1].ok) return {checked: n, failure: 'accepted'}
-    }
+    const r = rustCall<{done: boolean; ok: boolean}>({op: 'jev.validationFirst', text})
+    if (!r.done) return {checked: n, failure: `an invalid request (${text}) reached an effect`}
+    if (r.ok) return {checked: n, failure: 'accepted'}
     n++
   }
   return {checked: n}

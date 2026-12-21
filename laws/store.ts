@@ -1,24 +1,20 @@
-// The storage format marker (src/store/core.ts and host.ts, the store parts
-// of native/tests/policy-proofs.bend): a home written by a newer jev-fabric
-// is refused and never adopted or rewritten, whatever the verb; the current
+// The storage format marker (crates/jev-core/src/store.rs and
+// crates/jev-fabric/src/store/): a home written by a newer jev-fabric is
+// refused and never adopted or rewritten, whatever the verb; the current
 // format is used as is; an unmarked home is adopted by a writing verb (or the
-// call that created it) and left as it was by a read. Held to StoreCore on
-// every combination, and to the real host on real roots.
+// call that created it) and left as it was by a read. Held to Rust StoreCore
+// on every combination, and to the real Rust host on real roots.
 
 import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {bool, fun, nat, oneOf} from 'gdp-wired'
-import * as Host from '../src/store/host.ts'
-import * as Store from '../src/store/core.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {rand} from './kit.ts'
-import {RUST_LAWS, rustCall} from './rust-oracle.ts'
+import {rustCall} from './rust-oracle.ts'
 
+const MARKER = '{"store":1}\n'
 const MARKERS = ['none', 'unreadable', 'zero', 'current', 'newer'] as const
 
-// StoreCore.decide over Host's answer: what the home's marker says (none at
-// all, unreadable, store 0, store 1 or a newer store), whether the verb
-// writes, and whether this call just created the root.
 const decideFun = (sloppy = false) =>
   fun('store decision')
     .inputs({marker: oneOf(...MARKERS), mutating: bool, created: bool})
@@ -41,26 +37,20 @@ const decide = decideLaws(decideFun())
 
 const TEXT: Record<(typeof MARKERS)[number], string[]> = {
   none: [''],
-  // A leading zero is not JSON: {"store":0001} is unreadable, not store 1.
   unreadable: ['not json', '{"store":1.0}', '{"store":"1"}', '{"other":1}', '{"store":1,"store":1}', '[1]', '{"store":-1}', '{"store":0001}'],
   zero: ['{"store":0}', ' {"store":0} '],
-  current: [Store.marker, '{"store":1}', ' {"store":1,"note":"x"} ', '{"note":"x","store":1}'],
+  current: [MARKER, '{"store":1}', ' {"store":1,"note":"x"} ', '{"note":"x","store":1}'],
   newer: ['{"store":2}\n', '{"store":3,"note":"later"}', '{"store":281474976710655}'],
 }
-const asDecided = (d: Store.Decision) => ({adopt: d.d === 'adopt', refuse: d.d === 'refuse'})
 
-// Every combination, each with every marker text of its kind.
 function decideHeld(): Agreement {
   let checked = 0
   for (const variant of [0, 1, 2, 3, 4, 5, 6]) {
     const a = decideFun().compare(({marker, mutating, created}) => {
       const texts = TEXT[marker]
       const answer = (created ? '+' : '=') + texts[variant % texts.length]!
-      if (RUST_LAWS) {
-        const d = rustCall<{d: string}>({op: 'store.decide', answer, mutating})
-        return {adopt: d.d === 'adopt', refuse: d.d === 'refuse'}
-      }
-      return asDecided(Store.decide(answer, mutating))
+      const d = rustCall<{d: string}>({op: 'store.decide', answer, mutating})
+      return {adopt: d.d === 'adopt', refuse: d.d === 'refuse'}
     })
     if (a.failure) return a
     checked += a.checked
@@ -68,7 +58,6 @@ function decideHeld(): Agreement {
   return {checked, exhaustive: true}
 }
 
-// StoreCore.versioned over every store number: 0 unreadable, 1 accepted, any later one refused as newer.
 const versionFun = (sloppy = false) =>
   fun('store version')
     .inputs({n: nat})
@@ -80,11 +69,8 @@ const versionLaws = (f: ReturnType<typeof versionFun>) => [
 const versionHeld = () =>
   versionFun().compare(
     ({n}) => {
-      if (RUST_LAWS) {
-        const d = rustCall<{d: string}>({op: 'store.versioned', n, shown: String(n)})
-        return {accept: d.d === 'accept', refuse: d.d === 'refuse'}
-      }
-      return {accept: Store.versioned(n, String(n)).d === 'accept', refuse: Store.versioned(n, String(n)).d === 'refuse'}
+      const d = rustCall<{d: string}>({op: 'store.versioned', n, shown: String(n)})
+      return {accept: d.d === 'accept', refuse: d.d === 'refuse'}
     },
     {
       trials: 3000,
@@ -92,9 +78,6 @@ const versionHeld = () =>
     },
   )
 
-// The real host on real roots: a refused home's marker is never touched by
-// any check, read or writing; an unmarked one gains the marker exactly when
-// the verb writes or the call created the root.
 function hostHeld(): Agreement {
   const base = join(import.meta.dir, '..', '.tmp', `laws-store-${process.pid}`)
   const saved = process.env.JEV_FABRIC_HOME
@@ -112,19 +95,14 @@ function hostHeld(): Agreement {
         if (kind !== 'none') writeFileSync(join(home, '.jev-fabric-store.json'), text, {mode: 0o600})
       }
       process.env.JEV_FABRIC_HOME = home
-      const got = RUST_LAWS
-        ? (() => {
-            const r = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'store.hostAttempt', home, mutating})
-            return r.ok ? ({ok: true as const, value: undefined}) : ({ok: false as const, error: {code: r.code!, message: r.message!}})
-          })()
-        : Host.storeAttempt(mutating)
+      const got = rustCall<{ok: boolean; code?: number; message?: string}>({op: 'store.hostAttempt', home, mutating})
       const want = decideFun().run({marker: kind, mutating, created: fresh})
       const marker = join(home, '.jev-fabric-store.json')
       const after = existsSync(marker) ? readFileSync(marker, 'utf8') : null
       const fail = (what: string) => ({checked, failure: `${kind} ${JSON.stringify(text)} mutating=${mutating} fresh=${fresh}: ${what}`})
       if (got.ok === want.refuse) return fail(`answered ${JSON.stringify(got)}`)
-      if (!got.ok && got.error.code !== 22) return fail(`refused with ${got.error.code}`)
-      if (want.adopt ? after !== Store.marker : after !== (kind === 'none' ? null : text)) return fail(`marker is now ${JSON.stringify(after)}`)
+      if (!got.ok && got.code !== 22) return fail(`refused with ${got.code}`)
+      if (want.adopt ? after !== MARKER : after !== (kind === 'none' ? null : text)) return fail(`marker is now ${JSON.stringify(after)}`)
       checked++
     }
     return {checked}

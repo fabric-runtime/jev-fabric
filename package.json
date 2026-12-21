@@ -2,53 +2,51 @@
   "name": "jev-fabric",
   "version": "0.10.4",
   "private": true,
-  "description": "Native process orchestration with typed, explicit Jev decisions, written in TypeScript and proven with gdp-wired.",
+  "description": "Native Rust process orchestration with typed, explicit Jev decisions, proven with native gdp-wired laws.",
   "type": "module",
   "license": "MIT",
   "packageManager": "bun@1.4.4",
   "exports": {
     ".": {
-      "types": "./src/lib.ts",
-      "bun": "./src/lib.ts",
-      "default": "./src/lib.ts"
+      "types": "./npm/jev-fabric/index.d.ts",
+      "default": "./npm/jev-fabric/index.js"
+    },
+    "./client": {
+      "types": "./clients/typescript/jev-fabric.ts",
+      "default": "./clients/typescript/jev-fabric.ts"
     },
     "./package.json": "./package.json"
   },
   "bin": {
-    "jev-fabric": "build/jev-fabric"
+    "jev-fabric": "build/rust/jev-fabric"
   },
   "files": [
     "LICENSE",
     "README.md",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
     "clients",
     "docs",
     "examples",
     "install.sh",
     "scripts",
     "skills",
-    "static",
-    "src/**/*.ts",
-    "!src/**/*.test.ts",
-    "!src/**/*.test-main.ts",
-    "!src/**/*.test-util.ts"
+    "static"
   ],
   "scripts": {
-    "build": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/main.ts --outfile build/jev-fabric",
-    "build:linux-x64": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-linux-x64-baseline src/main.ts --outfile build/linux-x64/jev-fabric",
-    "build:linux-arm64": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-linux-arm64 src/main.ts --outfile build/linux-arm64/jev-fabric",
-    "build:darwin-arm64": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-darwin-arm64 src/main.ts --outfile build/darwin-arm64/jev-fabric",
-    "build:darwin-x64": "bun build --compile --minify --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-darwin-x64-baseline src/main.ts --outfile build/darwin-x64/jev-fabric",
-    "build:release": "sh scripts/build-release.sh",
+    "build": "node scripts/build-rust.mjs --host-only --oracle",
     "build:rust": "node scripts/build-rust.mjs --host-only --oracle",
-    "laws:rust": "bun run build:rust && JEV_LAWS_TARGET=rust bun run laws",
-    "test:rust": "cargo test --workspace && bun run build:rust && JEV_LAWS_TARGET=rust bun run laws && JEV_FABRIC_BIN=build/rust/jev-fabric bun test test/conformance/exec.test.ts test/rust/vertical.test.ts",
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
-    "test:unit": "bun test src",
-    "laws": "bun run laws/run.ts",
+    "build:all": "node scripts/build-rust.mjs --all-targets --audit",
+    "build:release": "sh scripts/build-release.sh",
+    "typecheck": "tsc -p tsconfig.json",
+    "test:unit": "cargo test --workspace",
+    "laws": "bun run build && bun run laws/run.ts",
+    "laws:rust": "bun run laws",
     "laws:doc": "bun scripts/laws-doc.ts",
-    "test:conformance": "bun run build && JEV_FABRIC_BIN=${JEV_FABRIC_BIN:-build/jev-fabric} bun test test/conformance",
-    "test": "bun run typecheck && bun run test:unit && bun run laws && bun scripts/laws-doc.ts --check && bun run test:conformance",
-    "demo": "bun run build && build/jev-fabric -- run examples/native/pipeline.ts"
+    "test:conformance": "bun run build && JEV_FABRIC_BIN=${JEV_FABRIC_BIN:-build/rust/jev-fabric} bun test test/conformance test/rust/vertical.test.ts",
+    "test:rust": "bun run test:unit && bun run laws && bun run test:conformance",
+    "test": "bun run typecheck && bun run test:unit && bun run laws && bun scripts/laws-doc.ts --check && bun run test:conformance"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

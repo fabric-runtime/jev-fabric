@@ -1,7 +1,7 @@
 "use strict";
-// Locates the prebuilt native executable installed through this package's
+// Locates the prebuilt native Rust executable installed through this package's
 // optional per-platform dependency. No install scripts, no downloads: npm (or
-// bun, pnpm, yarn) installs only the package whose os/cpu/libc match the host.
+// bun, pnpm, yarn) installs only the package whose os/cpu match the host.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -10,6 +10,8 @@ const PLATFORM_PACKAGES = {
   "darwin-x64": "jev-fabric-darwin",
   "linux-x64": "jev-fabric-linux-x64",
   "linux-arm64": "jev-fabric-linux-arm64",
+  "win32-x64": "jev-fabric-win32-x64",
+  "win32-arm64": "jev-fabric-win32-arm64",
 };
 
 /** The platform package name for this host, or undefined if none is published. */
@@ -27,7 +29,8 @@ function binaryPath() {
   } catch {
     return undefined;
   }
-  const binary = path.join(directory, "bin", "jev-fabric");
+  const exe = process.platform === "win32" ? "jev-fabric.exe" : "jev-fabric";
+  const binary = path.join(directory, "bin", exe);
   return fs.existsSync(binary) ? binary : undefined;
 }
 

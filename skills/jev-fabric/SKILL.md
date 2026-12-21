@@ -5,10 +5,11 @@ description: Run, supervise and observe native processes with bounded receipts, 
 
 # jev-fabric
 
-`jev-fabric` is a single executable (TypeScript compiled with Bun's runtime inside;
-no Node, Bun or Python to install). It owns child processes in their own process groups, keeps bounded
-receipts and event logs, and makes **explicit** typed Jev decisions. No output ever
-triggers a model call by itself: you decide when to ask.
+`jev-fabric` is a single native Rust executable (~1.5 MB; no Node, Bun or Python
+to install). It owns child processes in their own process groups (or Job Objects
+on Windows), keeps bounded receipts and event logs, and makes **explicit** typed
+Jev decisions. No output ever triggers a model call by itself: you decide when
+to ask.
 
 Every command here starts with `jev-fabric --`; the leading `--` is optional and
 dropped (`jev-fabric exec ...` is the same call). Every other argument reaches the
@@ -17,11 +18,11 @@ child literally.
 ## Check the install
 
 ```bash
-jev-fabric -- --version        # 0.10.4-native (Bun 1.4.4; darwin-arm64)
+jev-fabric -- --version        # 0.10.4-native (Rust; darwin-arm64)
 jev-fabric -- capabilities     # {"version":…,"protocol":2,"store":1,"platform":…,"features":[…]}
 ```
 
-If it is missing, install the release binary (macOS arm64/x64, Linux x64/arm64):
+If it is missing, install the release binary (macOS arm64/x64, static Linux x64/arm64, Windows x64/arm64):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fabric-runtime/jev-fabric/main/install.sh | sh
@@ -230,21 +231,14 @@ window moved past your offset. `closeInput` sends end of input; `stop`, `wait`,
 `typescript/jev-fabric.ts`). The protocol reference is `docs/serve-protocol.md`
 in the repository.
 
-## Composed programs in TypeScript
+## Driving loops from code
 
 For loops that need persistent interactive child sessions, concurrent calls or
-shared deadline scopes (a game bot, a crawler, a supervisor), write a TypeScript
-program against the library and run it:
-
-```bash
-jev-fabric -- run program.ts arg1 arg2      # the Bun inside jev-fabric runs it; nothing to install
-```
-
-`import {Jev, Scope, Session, exec} from 'jev-fabric'` resolves to the library
-the binary carries. Legacy Jev HTTPS keeps its TLS connection warm per process,
-so a program or a `serve` session making many Jev calls is much faster than
-repeated `jev` CLI invocations. See
-[references/typescript-api.md](references/typescript-api.md).
+shared budgets (a game bot, a crawler, a supervisor), drive `jev-fabric -- serve`
+using the single-file clients in `~/.local/share/jev-fabric/current/clients/`
+(`typescript/jev-fabric.ts` or `python/jev_fabric.py`). Legacy Jev HTTPS keeps
+its TLS connection warm per `serve` session, so a session making many Jev calls
+is much faster than repeated `jev` CLI invocations.
 
 ## Boundaries
 

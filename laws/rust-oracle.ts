@@ -1,12 +1,10 @@
 // Synchronous FFI bridge to Rust `libjev_oracle` so native `gdp-wired` laws
-// (`laws/*.ts`) hold the proven rules step-for-step against Rust `jev-core`
-// and `jev-fabric::store` when `JEV_LAWS_TARGET=rust`.
+// (`laws/*.ts`) hold every proven rule step-for-step against Rust `jev-core`
+// and `jev-fabric`.
 
 import {dlopen, FFIType, ptr, toArrayBuffer} from 'bun:ffi'
 import {existsSync} from 'node:fs'
 import {resolve} from 'node:path'
-
-export const RUST_LAWS = process.env.JEV_LAWS_TARGET === 'rust'
 
 type OracleFns = {
   jev_oracle_call: (buf: number, len: number, outLen: number) => number
@@ -33,7 +31,7 @@ function lib(): OracleFns {
   ].filter((p): p is string => Boolean(p))
   const found = candidates.find((p) => existsSync(p))
   if (!found) {
-    throw new Error(`${file} not found; run \`node scripts/build-rust.mjs --host-only --oracle\``)
+    throw new Error(`${file} not found; run \`bun run build:rust\``)
   }
   const {symbols} = dlopen(found, {
     jev_oracle_call: {args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.ptr},

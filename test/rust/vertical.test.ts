@@ -24,7 +24,7 @@ describe.concurrent('rust vertical slice', () => {
       version: vary.text(/^\d+\.\d+\.\d+-native$/),
       protocol: 2,
       store: 1,
-      platform: vary.text(/^(darwin|linux)-(arm64|x64)$/),
+      platform: vary.text(/^(darwin|linux|win32)-(arm64|x64)$/),
       features: vary.where('0.8.1 features in order, then additions',
         (v) => Array.isArray(v) && FEATURES.every((f, i) => v[i] === f)),
     }]);

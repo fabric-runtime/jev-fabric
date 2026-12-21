@@ -1,26 +1,12 @@
-// Decisions: which profile a request selects, how a profile merges into the
-// request, why an explicit provider ignores ambient targets, alias
-// canonicalization, and how a decision spends the shared budget. Each rule
-// or function is held to the real src/decision code.
-//
-// Ported from native/tests/decision-proofs.bend (the claims of
-// 0.8.1's decision proof coverage) and Decision.bend's accounting.
+// Decisions (crates/jev-core/src/decision/): which profile a request selects,
+// how a profile merges into the request, why an explicit provider ignores
+// ambient targets, alias canonicalization, and how a decision spends the
+// shared budget. Each rule or function is held to the real Rust code.
 
 import {bool, fun, nat, oneOf, rule, when} from 'gdp-wired'
-import type {Json} from '../src/codec/json.ts'
-import {field, fromJs, jobj, jstr} from '../src/codec/json.ts'
-import * as Core from '../src/jev/core.ts'
-import * as Config from '../src/decision/config.ts'
-import * as D from '../src/decision/decision-core.ts'
-import * as Profiles from '../src/decision/profiles.ts'
 import type {Entry} from './kit.ts'
 import {rand} from './kit.ts'
-import {RUST_LAWS, rustCall} from './rust-oracle.ts'
-
-// ---- Profile selection (DecisionProfiles.choose_profile) --------------------------
-//
-// A selector is a name or empty: as a natural, 0 is empty and k > 0 the k-th
-// name. `provider` is whether the request names a provider.
+import {rustCall} from './rust-oracle.ts'
 
 const chooseFun = (bug: {ambientFirst?: boolean; providerIgnored?: boolean} = {}) =>
   fun('choose profile')
@@ -46,52 +32,36 @@ function chooseHeld() {
       for (let a = 0; a < NAMES.length; a++)
         for (let d = 0; d < NAMES.length; d++) {
           n++
-          const got = RUST_LAWS
-            ? rustCall<{profile: string}>({op: 'decision.chooseProfile', explicit: NAMES[e]!, provider, ambient: NAMES[a]!, dflt: NAMES[d]!}).profile
-            : Profiles.chooseProfile(NAMES[e]!, provider ? jstr('openai') : undefined, NAMES[a]!, NAMES[d]!)
+          const got = rustCall<{profile: string}>({op: 'decision.chooseProfile', explicit: NAMES[e]!, provider, ambient: NAMES[a]!, dflt: NAMES[d]!}).profile
           const want = NAMES[(choose.run({explicit: e, provider, ambient: a, dflt: d}) as {profile: number}).profile]
           if (got !== want) return {checked: n, failure: `chooseProfile(${NAMES[e]}, ${provider}, ${NAMES[a]}, ${NAMES[d]}) = ${got}, the rule says ${want}`}
         }
   return {checked: n, exhaustive: true}
 }
 
-// explicit_provider_bypasses_document: a provider-only request comes back
-// unchanged with no profile, whatever the document and ambient selector.
 function bypassHeld() {
   const r = rand(31)
   const providers = ['openai', 'gemini', 'openrouter', 'vercel-ai-gateway', 'typesafe']
   for (let t = 0; t < 600; t++) {
-    const entries = Array.from({length: r(4)}, (_, i) => [NAMES[i + 1]!, fromJs({provider: providers[r(5)], model: `m${r(5)}`})] as [string, Json])
-    const doc: Profiles.Document = {profiles: entries, default: r(2) && entries.length ? entries[0]![0] : ''}
-    const request = jobj([['provider', jstr(providers[r(5)]!)]])
-    if (RUST_LAWS) {
-      const profilesObj = Object.fromEntries(entries.map(([k, v]) => [k, JSON.parse(JSON.stringify(v.t === 'obj' ? Object.fromEntries(v.fields.map(([fk, fv]) => [fk, fv.t === 'str' ? fv.v : null])) : {}))]))
-      const reqObj = {provider: (request.t === 'obj' && request.fields[0]![1].t === 'str') ? request.fields[0]![1].v : ''}
-      const got = rustCall<{ok: boolean; profile?: string; request?: unknown}>({
-        op: 'decision.applyDocument',
-        request: reqObj,
-        profiles: profilesObj,
-        default: doc.default,
-        ambient: NAMES[r(NAMES.length)]!,
-      })
-      if (!got.ok || got.profile !== '' || JSON.stringify(got.request) !== JSON.stringify(reqObj)) return {checked: t, failure: `applyDocument(${JSON.stringify(reqObj)}) = ${JSON.stringify(got)}`}
-    } else {
-      const got = Profiles.applyDocument(request, doc, NAMES[r(NAMES.length)]!)
-      if (!got.ok || got.value.profile !== '' || JSON.stringify(got.value.request) !== JSON.stringify(request)) return {checked: t, failure: `applyDocument(${JSON.stringify(request)}) = ${JSON.stringify(got)}`}
-    }
+    const entries = Array.from({length: r(4)}, (_, i) => [NAMES[i + 1]!, {provider: providers[r(5)]!, model: `m${r(5)}`}] as const)
+    const profilesObj = Object.fromEntries(entries)
+    const dflt = r(2) && entries.length ? entries[0]![0] : ''
+    const reqObj = {provider: providers[r(5)]!}
+    const got = rustCall<{ok: boolean; profile?: string; request?: unknown}>({
+      op: 'decision.applyDocument',
+      request: reqObj,
+      profiles: profilesObj,
+      default: dflt,
+      ambient: NAMES[r(NAMES.length)]!,
+    })
+    if (!got.ok || got.profile !== '' || JSON.stringify(got.request) !== JSON.stringify(reqObj)) return {checked: t, failure: `applyDocument(${JSON.stringify(reqObj)}) = ${JSON.stringify(got)}`}
   }
   return {checked: 600}
 }
 
-// ---- Whole-field overlay (DecisionProfiles.merge), one key at a time ---------------
-//
-// A key's value in the base and in the overrides: 0 absent, k > 0 the k-th
-// value. The merged value is the override's whenever there is one.
-
 const mergeFun = (deep = false) =>
   fun('merge one key')
     .inputs({base: nat, over: nat})
-    // The broken one keeps an old value that is present (a recursive merge's habit).
     .returns(({base, over}) => ({out: deep ? when(base.gt(0), base, over) : when(over.gt(0), over, base)}))
 const merge = mergeFun()
 const mergeLaws = (f: typeof merge) => [
@@ -104,48 +74,24 @@ function mergeHeld() {
   const r = rand(37)
   const KEYS = ['providerOptions', 'provider', 'model', 'temperature']
   const RAW_VALUES = [{order: ['x']}, {}, {nested: {deep: [1]}}, 'a', 0.5, null]
-  const VALUES = RAW_VALUES.map(fromJs)
-  const id = (v: Json | undefined) => (v === undefined ? 0 : VALUES.findIndex((x) => JSON.stringify(x) === JSON.stringify(v)) + 1)
   const rawId = (v: unknown) => (v === undefined ? 0 : RAW_VALUES.findIndex((x) => JSON.stringify(x) === JSON.stringify(v)) + 1)
   let checked = 0
   for (let t = 0; t < 800; t++) {
-    if (RUST_LAWS) {
-      const pickRaw = () => Object.fromEntries(KEYS.filter(() => r(2) === 1).map((k) => [k, RAW_VALUES[r(RAW_VALUES.length)]!]))
-      const base = pickRaw()
-      const over = pickRaw()
-      const got = rustCall<{ok: boolean; value?: Record<string, unknown>; keys?: string[]; message?: string}>({op: 'decision.merge', base, over})
-      if (!got.ok) return {checked, failure: `merge failed: ${got.message}`}
-      for (const k of KEYS) {
-        checked++
-        const want = (merge.run({base: rawId(base[k]), over: rawId(over[k])}) as {out: number}).out
-        if (rawId(got.value![k]) !== want) return {checked, failure: `merge(${JSON.stringify(base)}, ${JSON.stringify(over)}) at ${k}`}
-      }
-      const expected = [...Object.keys(base).filter((k) => !(k in over)), ...Object.keys(over)]
-      if (JSON.stringify(got.keys) !== JSON.stringify(expected)) return {checked, failure: `merge order ${got.keys} vs ${expected}`}
-      continue
-    }
-    const pick = () => jobj(KEYS.filter(() => r(2) === 1).map((k) => [k, VALUES[r(VALUES.length)]!] as [string, Json]))
-    const base = pick()
-    const over = pick()
-    const got = Profiles.merge(base, over)
-    if (!got.ok) return {checked, failure: `merge failed: ${got.error.message}`}
+    const pickRaw = () => Object.fromEntries(KEYS.filter(() => r(2) === 1).map((k) => [k, RAW_VALUES[r(RAW_VALUES.length)]!]))
+    const base = pickRaw()
+    const over = pickRaw()
+    const got = rustCall<{ok: boolean; value?: Record<string, unknown>; keys?: string[]; message?: string}>({op: 'decision.merge', base, over})
+    if (!got.ok) return {checked, failure: `merge failed: ${got.message}`}
     for (const k of KEYS) {
       checked++
-      const want = (merge.run({base: id(field(base, k)), over: id(field(over, k))}) as {out: number}).out
-      if (id(field(got.value, k)) !== want) return {checked, failure: `merge(${JSON.stringify(base)}, ${JSON.stringify(over)}) at ${k}`}
+      const want = (merge.run({base: rawId(base[k]), over: rawId(over[k])}) as {out: number}).out
+      if (rawId(got.value![k]) !== want) return {checked, failure: `merge(${JSON.stringify(base)}, ${JSON.stringify(over)}) at ${k}`}
     }
-    // The order: the base fields kept, then the overrides as given.
-    const keys = got.value.t === 'obj' ? got.value.fields.map(([k]) => k) : []
-    const expected = [...(base.t === 'obj' ? base.fields.map(([k]) => k).filter((k) => field(over, k) === undefined) : []), ...(over.t === 'obj' ? over.fields.map(([k]) => k) : [])]
-    if (JSON.stringify(keys) !== JSON.stringify(expected)) return {checked, failure: `merge order ${keys} vs ${expected}`}
+    const expected = [...Object.keys(base).filter((k) => !(k in over)), ...Object.keys(over)]
+    if (JSON.stringify(got.keys) !== JSON.stringify(expected)) return {checked, failure: `merge order ${got.keys} vs ${expected}`}
   }
   return {checked}
 }
-
-// ---- Explicit provider discards ambient targets (DecisionConfig.configure_explicit) --
-//
-// The model (and the endpoint, the same way): the request's, else (with no
-// explicit provider) the ambient DECISION_MODEL, else the preset's.
 
 const targetFun = (inherit = false) =>
   fun('target model')
@@ -163,6 +109,15 @@ const targetLaws = (f: typeof target) => [
   f.law('a request model always wins', ({request}) => [request.gt(0)], ({model}, {request}) => model.eq(request)),
 ]
 
+const PRESET_MODELS: Record<string, string> = {
+  openai: 'gpt-6-luna',
+  gemini: 'gemini-decision-2',
+  openrouter: '~typesafe/jev-latest',
+  typesafe: 'jev-latest',
+  'cloudflare-workers-ai': 'typesafe/jev',
+  custom: '',
+}
+
 function targetHeld() {
   const r = rand(41)
   const models = ['', 'request-model']
@@ -172,64 +127,41 @@ function targetHeld() {
   let checked = 0
   for (let t = 0; t < 600; t++) {
     const provider = providers[r(providers.length)]!
-    const settings = Config.PRESETS.find((p) => p.provider === provider)!
+    const presetModel = PRESET_MODELS[provider]!
     const m = models[r(2)]!
-    const req = jobj([['provider', jstr(provider)], ...(m ? ([['model', jstr(m)]] as [string, Json][]) : [])])
-    const explicit = r(2) === 1 ? field(req, 'provider') : undefined
+    const reqObj = m ? {provider, model: m} : {provider}
+    const hasExplicit = r(2) === 1
     const [ma, mb] = [ambient[r(3)]!, ambient[r(3)]!]
     const [ea, eb] = [endpoints[r(4)]!, endpoints[r(4)]!]
     const account = r(2) ? '0123456789abcdef0123456789abcdef' : 'bad'
-    if (RUST_LAWS) {
-      const reqObj = m ? {provider, model: m} : {provider}
-      const hasExplicit = explicit !== undefined
-      const a = rustCall<{ok: boolean; model?: string; code?: number; message?: string}>({
-        op: 'decision.configureExplicit',
-        request: reqObj,
-        provider,
-        modelEnv: ma,
-        endpointEnv: ea,
-        account,
-        explicit: hasExplicit,
-      })
-      const b = rustCall<{ok: boolean; model?: string; code?: number; message?: string}>({
-        op: 'decision.configureExplicit',
-        request: reqObj,
-        provider,
-        modelEnv: mb,
-        endpointEnv: eb,
-        account,
-        explicit: hasExplicit,
-      })
-      checked++
-      if (hasExplicit && JSON.stringify(a) !== JSON.stringify(b)) return {checked, failure: `configureExplicit differs on ambient ${ma}/${ea} vs ${mb}/${eb}`}
-      if (a.ok && settings.provider !== 'cloudflare-workers-ai') {
-        const names = ['', m || 'x', ma || 'y', settings.model]
-        const want = (target.run({explicit: hasExplicit, request: m ? 1 : 0, ambient: ma ? 2 : 0, preset: 3}) as {model: number}).model
-        if (a.model !== names[want]) return {checked, failure: `configure model ${a.model}, the rule says ${names[want]}`}
-      }
-      continue
-    }
-    const a = Config.configureExplicit(req, settings, ma, ea, account, explicit)
-    const b = Config.configureExplicit(req, settings, mb, eb, account, explicit)
+    const a = rustCall<{ok: boolean; model?: string; code?: number; message?: string}>({
+      op: 'decision.configureExplicit',
+      request: reqObj,
+      provider,
+      modelEnv: ma,
+      endpointEnv: ea,
+      account,
+      explicit: hasExplicit,
+    })
+    const b = rustCall<{ok: boolean; model?: string; code?: number; message?: string}>({
+      op: 'decision.configureExplicit',
+      request: reqObj,
+      provider,
+      modelEnv: mb,
+      endpointEnv: eb,
+      account,
+      explicit: hasExplicit,
+    })
     checked++
-    // Noninterference on the real code, failures included.
-    if (explicit !== undefined && JSON.stringify(a) !== JSON.stringify(b)) return {checked, failure: `configureExplicit differs on ambient ${ma}/${ea} vs ${mb}/${eb}`}
-    if (a.ok && settings.provider !== 'cloudflare-workers-ai') {
-      const names = ['', m || 'x', ma || 'y', settings.model]
-      const want = (target.run({explicit: explicit !== undefined, request: m ? 1 : 0, ambient: ma ? 2 : 0, preset: 3}) as {model: number}).model
-      if (a.value.model !== names[want]) return {checked, failure: `configure model ${a.value.model}, the rule says ${names[want]}`}
+    if (hasExplicit && JSON.stringify(a) !== JSON.stringify(b)) return {checked, failure: `configureExplicit differs on ambient ${ma}/${ea} vs ${mb}/${eb}`}
+    if (a.ok && provider !== 'cloudflare-workers-ai') {
+      const names = ['', m || 'x', ma || 'y', presetModel]
+      const want = (target.run({explicit: hasExplicit, request: m ? 1 : 0, ambient: ma ? 2 : 0, preset: 3}) as {model: number}).model
+      if (a.model !== names[want]) return {checked, failure: `configure model ${a.model}, the rule says ${names[want]}`}
     }
   }
   return {checked}
 }
-
-// ---- Alias canonicalization (DecisionConfig.canonical) ------------------------------
-//
-// A provider name as a natural:
-//   1 vercel-ai-gateway -> 2 vercel
-//   3 gemini-decisions  -> 5 gemini
-//   4 google-decisions  -> 5 gemini
-//   others themselves.
 
 const canonicalFun = (swap = false) =>
   fun('canonical provider')
@@ -248,21 +180,14 @@ function canonicalHeld() {
   let n = 0
   for (const [i, p] of names.entries()) {
     n++
-    const c1 = RUST_LAWS ? rustCall<{c: string}>({op: 'decision.canonical', p}).c : Config.canonical(p)
-    const c2 = RUST_LAWS ? rustCall<{c: string}>({op: 'decision.canonical', p: c1}).c : Config.canonical(c1)
+    const c1 = rustCall<{c: string}>({op: 'decision.canonical', p}).c
+    const c2 = rustCall<{c: string}>({op: 'decision.canonical', p: c1}).c
     if (c2 !== c1) return {checked: n, failure: `canonical(${p})`}
     const out = canonical.run({p: i}) as {c1: number}
     if (names[out.c1] !== c1) return {checked: n, failure: `canonical(${p}) = ${c1}, the rule says ${names[out.c1]}`}
   }
   return {checked: n, exhaustive: true}
 }
-
-// ---- The decision budget (Core.reserve, Decision.account) ---------------------------
-//
-// A run of reservations and accountings. Known usage spends; a report past
-// what is left overshoots (checked before adding: the tokens saturate one
-// past the limit and every call is gone); unknown or invalid usage stops the
-// budget, since it cannot be bounded.
 
 type Bugs = {keepOnUnknown?: boolean; overshootAfter?: boolean; refund?: boolean}
 const USAGE = ['known', 'unknown', 'invalid'] as const
@@ -306,36 +231,27 @@ const budgetHeld = () =>
     {
       init: ({calls}) => ({remaining: calls, evaluations: 0, tokens: 0}),
       step: ({limit}, st, {op, usage, input, output}) => {
-        const b: Core.Budget = {remaining: st.remaining as number, evaluations: st.evaluations as number, tokens: st.tokens as number, limit}
-        if (RUST_LAWS) {
-          if (op === 'reserve') {
-            const r = rustCall<{ok: boolean; remaining?: number; evaluations?: number; tokens?: number}>({
-              op: 'jev.reserve',
-              remaining: b.remaining,
-              evaluations: b.evaluations,
-              tokens: b.tokens,
-              limit: b.limit,
-            })
-            return r.ok ? {remaining: r.remaining!, evaluations: r.evaluations!, tokens: r.tokens!} : {remaining: b.remaining, evaluations: b.evaluations, tokens: b.tokens}
-          }
-          const next = rustCall<{remaining: number; evaluations: number; tokens: number}>({
-            op: 'decision.account',
+        const b = {remaining: st.remaining as number, evaluations: st.evaluations as number, tokens: st.tokens as number, limit}
+        if (op === 'reserve') {
+          const r = rustCall<{ok: boolean; remaining?: number; evaluations?: number; tokens?: number}>({
+            op: 'jev.reserve',
             remaining: b.remaining,
             evaluations: b.evaluations,
             tokens: b.tokens,
             limit: b.limit,
-            usage,
-            input,
-            output,
           })
-          return {remaining: next.remaining, evaluations: next.evaluations, tokens: next.tokens}
+          return r.ok ? {remaining: r.remaining!, evaluations: r.evaluations!, tokens: r.tokens!} : {remaining: b.remaining, evaluations: b.evaluations, tokens: b.tokens}
         }
-        if (op === 'reserve') {
-          const next = Core.reserve(b) ?? b
-          return {remaining: next.remaining, evaluations: next.evaluations, tokens: next.tokens}
-        }
-        const u: D.Usage = usage === 'known' ? {kind: 'known', input: BigInt(input), output: BigInt(output)} : {kind: usage as 'unknown' | 'invalid'}
-        const [next] = D.account(b, u)
+        const next = rustCall<{remaining: number; evaluations: number; tokens: number}>({
+          op: 'decision.account',
+          remaining: b.remaining,
+          evaluations: b.evaluations,
+          tokens: b.tokens,
+          limit: b.limit,
+          usage,
+          input,
+          output,
+        })
         return {remaining: next.remaining, evaluations: next.evaluations, tokens: next.tokens}
       },
     },

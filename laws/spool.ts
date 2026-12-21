@@ -1,20 +1,18 @@
-// Reads by byte offset (src/spool/core.ts, the spool parts of
-// native/tests/policy-proofs.bend): loss below the retained window is
-// disclosed exactly, a read with nothing lost omits nothing, a read never
-// returns bytes the writer has not published or no longer holds, a rolling
-// spool's two slices cover the span once, an ended stream holds nothing
-// back, and a long poll answers at its ceiling. Held to SpoolCore.
+// Reads by byte offset (crates/jev-core/src/spool.rs): loss below the
+// retained window is disclosed exactly, a read with nothing lost omits
+// nothing, a read never returns bytes the writer has not published or no
+// longer holds, a rolling spool's two slices cover the span once, an ended
+// stream holds nothing back, and a long poll answers at its ceiling. Held to
+// Rust SpoolCore.
 
 import {bool, fun, min, nat, when} from 'gdp-wired'
-import * as Core from '../src/spool/core.ts'
 import type {Agreement, Entry} from './kit.ts'
 import {rand} from './kit.ts'
-import {RUST_LAWS, rustCall} from './rust-oracle.ts'
+import {rustCall} from './rust-oracle.ts'
 
+const RING = 1_048_576
 const big = (r: (n: number) => number) => [0, 1, 2, 3, 15, 16, 2048, 65535, 65536, 1048575, 1048576, 1048577, 2097152, r(5000000)][r(14)]!
 
-// SpoolCore.span: `retained` is the oldest byte still held, `count` the bytes
-// written so far; a read asks for `max` bytes from `offset`.
 const spanFun = (sloppy = false) =>
   fun('read span')
     .inputs({retained: nat, count: nat, offset: nat, max: nat})
@@ -32,18 +30,13 @@ const spanLaws = (f: ReturnType<typeof spanFun>) => [
 ]
 const spanHeld = () =>
   spanFun().compare(
-    ({retained, count, offset, max}) =>
-      RUST_LAWS
-        ? rustCall<{start: number; length: number; omitted: number}>({op: 'spool.span', retained, count, offset, max})
-        : Core.span(retained, count, offset, max),
+    ({retained, count, offset, max}) => rustCall<{start: number; length: number; omitted: number}>({op: 'spool.span', retained, count, offset, max}),
     {
       trials: 6000,
       draw: (r) => ({retained: big(r), count: big(r), offset: big(r), max: [0, 1, 2048, 65536, r(70000)][r(5)]!}),
     },
   )
 
-// SpoolCore.slices: where a span of a rolling spool lies, byte N at 16 + N mod 1 MiB.
-const RING = Core.ring
 const slicesFun = (sloppy = false) =>
   fun('ring slices')
     .params({ring: nat})
@@ -67,9 +60,7 @@ function slicesHeld(): Agreement {
     const start = big(r) + r(3) * RING
     const length = [0, 1, 6, 16, 65536, RING - 1, RING][r(7)]!
     const want = slicesFun().run({start, length}, {ring: RING})
-    const got = RUST_LAWS
-      ? rustCall<{slices: {at: number; length: number}[]}>({op: 'spool.slices', start, length}).slices
-      : Core.slices(start, length)
+    const got = rustCall<{slices: {at: number; length: number}[]}>({op: 'spool.slices', start, length}).slices
     const second = got[1]?.length ?? 0
     if (got[0]!.at !== want.at || got[0]!.length !== want.first || second !== want.second || (got[1] && got[1].at !== 16))
       return {checked, failure: `slices(${start}, ${length}) = ${JSON.stringify(got)}, the rule says ${JSON.stringify(want)}`}
@@ -78,8 +69,6 @@ function slicesHeld(): Agreement {
   return {checked}
 }
 
-// SpoolCore.overwritten: bytes read from `start` that the writer wrapped over
-// while they were read, by the header published after (`after` bytes written).
 const lostFun = (sloppy = false) =>
   fun('overwritten while read')
     .inputs({start: nat, length: nat, after: nat})
@@ -91,7 +80,7 @@ const lostLaws = (f: ReturnType<typeof lostFun>) => [
 const lostHeld = () =>
   lostFun().compare(
     ({start, length, after}) => ({
-      lost: RUST_LAWS ? rustCall<{lost: number}>({op: 'spool.overwritten', start, length, after}).lost : Core.overwritten(start, length, after),
+      lost: rustCall<{lost: number}>({op: 'spool.overwritten', start, length, after}).lost,
     }),
     {
       trials: 5000,
@@ -99,8 +88,6 @@ const lostHeld = () =>
     },
   )
 
-// SpoolCore.kept: a read holds back a trailing partial character (`held`
-// bytes, 0 to 3) unless the stream has ended.
 const keptFun = (sloppy = false) =>
   fun('kept bytes')
     .inputs({length: nat, held: nat, ended: bool})
@@ -116,15 +103,12 @@ function keptHeld(): Agreement {
   let checked = 0
   for (let t = 0; t < 5000; t++) {
     const bytes = new Uint8Array(Array.from({length: r(6)}, () => pieces[r(pieces.length)]!).flat())
-    const held = RUST_LAWS ? rustCall<{held: number}>({op: 'spool.held', bytes: [...bytes]}).held : Core.held(bytes)
+    const held = rustCall<{held: number}>({op: 'spool.held', bytes: [...bytes]}).held
     if (held > 3 || held > bytes.length) return {checked, failure: `held(${[...bytes]}) = ${held}`}
     for (const ended of [false, true]) {
       const want = keptFun().run({length: bytes.length, held, ended}).kept
-      const gotLen = RUST_LAWS
-        ? rustCall<{len: number}>({op: 'spool.kept', bytes: [...bytes], ended}).len
-        : Core.kept(bytes, ended).length
+      const gotLen = rustCall<{len: number}>({op: 'spool.kept', bytes: [...bytes], ended}).len
       if (gotLen !== want) return {checked, failure: `kept(${[...bytes]}, ${ended}) has ${gotLen} bytes, the rule ${want}`}
-      // What a live read keeps never ends inside a character that could still complete.
       if (!ended && gotLen < bytes.length && held === 0) return {checked, failure: `kept(${[...bytes]}) held back bytes it should not`}
       checked++
     }
@@ -132,7 +116,6 @@ function keptHeld(): Agreement {
   return {checked}
 }
 
-// SpoolCore.answer_now: a long poll answers once bytes can be returned, the stream has ended, or its ceiling has passed.
 const answerFun = (sloppy = false) =>
   fun('long poll answer')
     .inputs({expired: bool, returned: bool, eof: bool})
@@ -140,9 +123,7 @@ const answerFun = (sloppy = false) =>
 const answerLaws = (f: ReturnType<typeof answerFun>) => [f.law('long_poll_answers_at_its_ceiling', ({expired}) => [expired], ({answer}) => answer)]
 const answerHeld = () =>
   answerFun().compare(({expired, returned, eof}) => ({
-    answer: RUST_LAWS
-      ? rustCall<{answer: boolean}>({op: 'spool.answerNow', expired, returned, eof}).answer
-      : Core.answerNow(expired, returned, eof),
+    answer: rustCall<{answer: boolean}>({op: 'spool.answerNow', expired, returned, eof}).answer,
   }))
 
 export const entries: Entry[] = [
