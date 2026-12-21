@@ -1,5 +1,11 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.2
+
+- **100% Native Rust `gdp-wired` laws (`crates/jev-laws`)**: Migrated all 303 formal policy law rows to [`gdp-wired` `v0.72.2`](https://github.com/monotykamary/gdp-wired)'s Native Rust SDK (`gdp_rule!`, `gdp_fun!`, `#[derive(GdpChoice)]`, and `RuleBuilder` with ghost map sums), verified with zero solver trust by `gdp-wired-kernel` and held directly in-process against `crates/jev-core` and `crates/jev-fabric`.
+- **Removed all Rust↔TypeScript bridge residue**: Deleted `crates/jev-oracle/` (the `cdylib`/stdio FFI bridge), `laws/*.ts`, `scripts/laws-doc.ts`, `--oracle` in `scripts/build-rust.mjs`, and `gdp-wired` / `gdp-wired-cli` npm devDependencies. `docs/laws.md` is now generated directly from Rust (`cargo run --release -p jev-laws -- --doc`).
+- **Ported `examples/native/*.ts`**: Updated all 7 native example scripts to drive `jev-fabric -- serve` via `clients/typescript/jev-fabric.ts` (`Fabric`).
+
 ## Changes in 0.11.1
 
 - Scoped the Windows npm platform packages under `@monotykamary/jev-fabric-win32-x64` and `@monotykamary/jev-fabric-win32-arm64` with npm Trusted Publishing (OIDC) so all 6 npm packages publish cleanly alongside GitHub Releases.
