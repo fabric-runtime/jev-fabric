@@ -1,0 +1,14 @@
+[package]
+name = "jev-laws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Native Rust gdp-wired formal proofs and step-for-step comparisons for jev-fabric"
+
+[dependencies]
+jev-core = { path = "../jev-core" }
+jev-fabric = { path = "../jev-fabric" }
+gdp-wired = { git = "https://github.com/monotykamary/gdp-wired", tag = "v0.72.2" }
+indexmap = "2"
+serde = { version = "1", features = ["derive"] }

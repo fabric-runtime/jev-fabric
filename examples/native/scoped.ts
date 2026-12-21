@@ -1,8 +1,15 @@
-// Both commands share one budget, concurrently; neither restarts its clock.
-// The budget is not a separate OS cancellation group.
-import {Scope, receipt} from 'jev-fabric'
+// Both commands share one session budget, concurrently; neither restarts its clock.
+// bun examples/native/scoped.ts
+import { Fabric } from '../../clients/typescript/jev-fabric.ts'
 
-const scope = Scope.open()
-const [first, second] = await Promise.all([scope.exec(['/bin/echo', 'first']), scope.exec(['/bin/echo', 'second'])])
-console.log(receipt(first))
-console.log(receipt(second))
+const fabric = await Fabric.open()
+try {
+  const [first, second] = await Promise.all([
+    fabric.exec(['/bin/echo', 'first']),
+    fabric.exec(['/bin/echo', 'second']),
+  ])
+  console.log(JSON.stringify(first))
+  console.log(JSON.stringify(second))
+} finally {
+  await fabric.close()
+}

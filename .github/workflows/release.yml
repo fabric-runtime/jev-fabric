@@ -43,8 +43,9 @@ jobs:
           version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' package.json)
           [ "${tag#v}" = "$version" ] || { echo "tag $tag but package.json $version" >&2; exit 1; }
       - run: bun run typecheck
-      - run: cargo test --workspace
-      - run: bun run laws
+      - run: cargo test -p jev-core -p jev-fabric
+      - run: cargo run --release -p jev-laws
+      - run: cargo run --release -p jev-laws -- --doc-check
       - run: node scripts/build-rust.mjs --all-targets --audit
       - run: |
           set -eux

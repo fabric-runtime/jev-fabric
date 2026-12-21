@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/jev-core",
     "crates/jev-fabric",
-    "crates/jev-oracle",
+    "crates/jev-laws",
 ]
 
 [workspace.package]

@@ -325,11 +325,11 @@ try {
 
 ```sh
 bun install --frozen-lockfile
-bun run typecheck                # laws, tests, scripts and the TypeScript client
-bun run test:unit                # cargo test --workspace
-bun run laws                     # gdp-wired vs compiled Rust libjev_oracle, ends ALL LAWS PROVEN
+bun run typecheck                # tests, scripts, examples, and the TypeScript client
+bun run test:unit                # cargo test -p jev-core -p jev-fabric
+bun run laws                     # cargo run --release -p jev-laws (303 native Rust gdp-wired laws)
 bun run test:conformance         # builds Rust binary, then runs the full black-box suite
-bun run test                     # all of the above
+bun run test                     # all of the above + docs/laws.md freshness check
 ```
 
 More: [architecture](docs/architecture.md), [shell composition](docs/composition.md),
