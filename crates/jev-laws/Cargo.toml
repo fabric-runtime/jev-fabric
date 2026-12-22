@@ -9,6 +9,6 @@ description = "Native Rust gdp-wired formal proofs and step-for-step comparisons
 [dependencies]
 jev-core = { path = "../jev-core" }
 jev-fabric = { path = "../jev-fabric" }
-gdp-wired = { git = "https://github.com/monotykamary/gdp-wired", tag = "v0.73.0" }
+gdp-wired = { git = "https://github.com/monotykamary/gdp-wired", tag = "v0.74.0" }
 indexmap = "2"
 serde = { version = "1", features = ["derive"] }

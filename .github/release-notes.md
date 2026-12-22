@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.4
+
+- Update the native Rust proof suite to [gdp-wired v0.74.0](https://github.com/monotykamary/gdp-wired/tree/v0.74.0).
+
 ## Changes in 0.11.3
 
 - Updated [`gdp-wired`](https://github.com/monotykamary/gdp-wired) to `v0.73.0` and re-proved all 303 laws (`bun run laws`).
