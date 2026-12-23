@@ -44,8 +44,8 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "gdp-wired"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-discover",
  "gdp-wired-gdp",
@@ -62,8 +62,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-discover"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-ir",
  "gdp-wired-kernel",
@@ -75,8 +75,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-gdp"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-discover",
  "gdp-wired-ir",
@@ -88,8 +88,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-interchange"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-ir",
  "gdp-wired-kernel",
@@ -101,8 +101,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-ir"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "indexmap",
  "serde",
@@ -112,8 +112,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-kernel"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-ir",
  "indexmap",
@@ -123,8 +123,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-macros"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -133,8 +133,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-solver"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-ir",
  "gdp-wired-kernel",
@@ -146,8 +146,8 @@ dependencies = [
 
 [[package]]
 name = "gdp-wired-workflows"
-version = "0.74.0"
-source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.74.0#0511f80bca5274cc6673ced3b9717f8c4acb1ff5"
+version = "0.75.0"
+source = "git+https://github.com/monotykamary/gdp-wired?tag=v0.75.0#ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5"
 dependencies = [
  "gdp-wired-discover",
  "gdp-wired-gdp",
@@ -214,11 +214,11 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jev-core"
-version = "0.11.4"
+version = "0.11.5"
 
 [[package]]
 name = "jev-fabric"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "jev-core",
  "libc",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "jev-laws"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "gdp-wired",
  "indexmap",

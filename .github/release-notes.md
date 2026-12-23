@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.5
+
+- Recheck the native process and decision laws with [gdp-wired v0.75.0](https://github.com/monotykamary/gdp-wired/tree/v0.75.0).
+
 ## Changes in 0.11.4
 
 - Update the native Rust proof suite to [gdp-wired v0.74.0](https://github.com/monotykamary/gdp-wired/tree/v0.74.0).
