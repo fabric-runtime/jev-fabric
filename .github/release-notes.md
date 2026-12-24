@@ -1,5 +1,10 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.11.6
+
+- Build with Rust 1.101.0 and Cargo. Cross-build and audit all six targets with cargo-portable 0.11.0. Source builds no longer require Prism Forge.
+- Report the compiler version used for the executable and check all 303 laws with gdp-wired 0.75.1.
+
 ## Changes in 0.11.5
 
 - Recheck the native process and decision laws with [gdp-wired v0.75.0](https://github.com/monotykamary/gdp-wired/tree/v0.75.0).

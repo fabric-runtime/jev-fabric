@@ -1,6 +1,6 @@
 {
   "name": "jev-fabric",
-  "version": "0.11.5",
+  "version": "0.11.6",
   "private": true,
   "description": "Native Rust process orchestration with typed, explicit Jev decisions, proven with native gdp-wired laws.",
   "type": "module",

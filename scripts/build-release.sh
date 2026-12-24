@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build native Rust release executables with Prism Forge + cargo-portable and
+# Build native Rust release executables with cargo-portable and
 # package each one into dist/jev-fabric-<platform>.tar.gz, then write
 # dist/SHA256SUMS.
 #

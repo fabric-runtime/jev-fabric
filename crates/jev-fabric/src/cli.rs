@@ -42,7 +42,7 @@ pub fn platform() -> String {
 }
 
 fn runtime() -> &'static str {
-    "Rust 1.100.1"
+    concat!("Rust ", env!("JEV_RUSTC_VERSION"))
 }
 
 fn configured(command: &str) -> CoreResult<u64> {

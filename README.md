@@ -15,7 +15,7 @@ The original `jev` command still works for existing scripts.
 
 Written in Rust (`#![no_std]` pure policy core in `crates/jev-core`, native
 driver in `crates/jev-fabric`) and built into a ~1.5 MB standalone executable
-with [Forge](https://forge.prismsdk.dev/) and `cargo-portable`, with every law
+with Cargo and `cargo-portable`, with every law
 of its pure core proven by [gdp-wired](https://github.com/monotykamary/gdp-wired)
 and held step-for-step against the compiled Rust code. No Node, Bun, Python or
 daemon at runtime. Independent of Pi, Codex, Claude or any other harness.
@@ -91,17 +91,14 @@ Requires Rust (stable toolchain).
 
 ```sh
 cargo build --release -p jev-fabric     # → target/release/jev-fabric
-# Or with Forge:
+# Copy the host build into the distribution directory:
 node scripts/build-rust.mjs             # → build/rust/jev-fabric
 build/rust/jev-fabric -- --help
-# All 6 targets with Forge + cargo-portable, each artifact audited:
+# All 6 targets with cargo-portable, each artifact audited:
 node scripts/build-rust.mjs --all-targets --audit
 ```
 
-On macOS and Linux x86-64 the script requires [Prism Forge](https://forge.prismsdk.dev/)
-and stops with install instructions when it is missing. Set
-`JEV_FABRIC_RUST_BUILDER=cargo` to build with Cargo instead. With `CI=true`,
-Forge is optional.
+The host build uses Cargo. Install cargo-portable for cross-compilation and ABI audits.
 
 </details>
 

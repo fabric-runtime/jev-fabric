@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    # Cross-compile all 6 targets with Prism Forge + cargo-portable on Linux,
+    # Cross-compile all 6 targets with cargo-portable on Linux,
     # then assemble darwin-universal and ad-hoc sign on macOS.
     runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-large' || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -25,18 +25,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
       - uses: messense/setup-cargo-portable@main
         with:
+          version: "0.11.0"
           targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
           prepare: "true"
-      - name: Install Prism Forge
-        run: |
-          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
-            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
-          fi
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: The tag matches package.json
         run: |

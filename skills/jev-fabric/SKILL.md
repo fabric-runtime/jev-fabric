@@ -18,7 +18,7 @@ child literally.
 ## Check the install
 
 ```bash
-jev-fabric -- --version        # 0.10.4-native (Rust; darwin-arm64)
+jev-fabric -- --version        # 0.11.6-native (Rust 1.101.0; darwin-arm64)
 jev-fabric -- capabilities     # {"version":…,"protocol":2,"store":1,"platform":…,"features":[…]}
 ```
 
