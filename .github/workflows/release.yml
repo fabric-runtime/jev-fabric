@@ -16,7 +16,7 @@ jobs:
   build:
     # Cross-compile all 6 targets with cargo-portable on Linux,
     # then assemble darwin-universal and ad-hoc sign on macOS.
-    runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-large' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +61,7 @@ jobs:
 
   macos-package:
     needs: build
-    runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-macos' || 'macos-latest' }}
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -104,17 +104,17 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - runner: instabox-medium
+          - runner: ubuntu-22.04
             archives: linux-x64
           - runner: ubuntu-22.04-arm
             archives: linux-arm64
-          - runner: instabox-macos
+          - runner: macos-latest
             archives: darwin-arm64 darwin-universal
           - runner: macos-15-intel
             archives: darwin-x64 darwin-universal
           - runner: windows-latest
             archives: win32-x64
-    runs-on: ${{ github.repository != 'fabric-runtime/jev-fabric' && (matrix.runner == 'instabox-medium' && 'ubuntu-22.04' || matrix.runner == 'instabox-macos' && 'macos-latest' || matrix.runner) || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -149,7 +149,7 @@ jobs:
 
   publish:
     needs: smoke
-    runs-on: ${{ github.repository == 'fabric-runtime/jev-fabric' && 'instabox-small' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
