@@ -22,12 +22,18 @@ fn ensure_crypto_provider() {
 
 pub struct HttpClient {
     agent: ureq::Agent,
+    ca_bundle: Option<String>,
 }
 
 impl HttpClient {
     pub fn new(ca_bundle: Option<&str>) -> CoreResult<Self> {
+        Self::new_with_pool(ca_bundle, 3)
+    }
+
+    pub fn new_with_pool(ca_bundle: Option<&str>, max_idle_per_host: usize) -> CoreResult<Self> {
         ensure_crypto_provider();
-        let root_certs = if let Some(path) = ca_bundle.filter(|p| !p.is_empty()) {
+        let normalized_ca = ca_bundle.filter(|p| !p.is_empty()).map(str::to_string);
+        let root_certs = if let Some(ref path) = normalized_ca {
             let pem = fs::read(path).map_err(|_| {
                 jev_core::result::ErrInfo::new(1, "failed to load CURL_CA_BUNDLE")
             })?;
@@ -43,6 +49,8 @@ impl HttpClient {
             ureq::tls::RootCerts::WebPki
         };
 
+        let per_host = max_idle_per_host.max(3);
+        let total = per_host.saturating_mul(2).max(10);
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(root_certs)
@@ -52,10 +60,17 @@ impl HttpClient {
             .max_redirects(0)
             .proxy(None)
             .http_status_as_error(false)
+            .max_idle_connections_per_host(per_host)
+            .max_idle_connections(total)
             .build();
         Ok(Self {
             agent: config.into(),
+            ca_bundle: normalized_ca,
         })
+    }
+
+    pub fn matches_ca_bundle(&self, ca_bundle: Option<&str>) -> bool {
+        self.ca_bundle.as_deref() == ca_bundle.filter(|p| !p.is_empty())
     }
 
     pub fn post_bounded(

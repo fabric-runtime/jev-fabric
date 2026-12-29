@@ -40,6 +40,12 @@ export interface FabricOptions {
   maxEvaluations?: number;
   /** Reported Jev tokens for the whole session; defaults to 100000. */
   maxTokens?: number;
+  /**
+   * Max concurrent `decide` / `jev` calls inside this session (1..32, default 1).
+   * When > 1, `maxEvaluations` is reserved atomically before dispatch; up to N-1
+   * already-in-flight calls may complete after token exhaustion or unknown usage.
+   */
+  decisionConcurrency?: number;
   /** Non-secret routing profiles, snapshotted into DECISION_PROFILES at startup. */
   decisionProfiles?: DecisionProfiles;
   env?: NodeJS.ProcessEnv;
@@ -52,6 +58,8 @@ export interface Ready {
   timeoutMs: number;
   maxEvaluations: number;
   maxTokens: number;
+  /** Present (> 1) when opened with `decisionConcurrency` > 1. */
+  decisionConcurrency?: number;
   /** The storage format this binary reads and writes. */
   store: number;
   /** For example `darwin-arm64` or `linux-x64`. */
@@ -442,8 +450,9 @@ interface Pending {
 /**
  * One `jev-fabric -- serve` session. Requests may be issued concurrently and
  * are answered as they complete, matched by id. Writes, closes and stops of
- * one session child apply in the order they were sent; `jev` requests run one
- * at a time. Closing the session stops its session children.
+ * one session child apply in the order they were sent; `jev` and `decide`
+ * requests run one at a time by default, or up to `decisionConcurrency` (1..32)
+ * concurrently when opted in. Closing the session stops its session children.
  */
 export class Fabric {
   readonly ready: Ready;
@@ -469,11 +478,24 @@ export class Fabric {
   }
 
   static async open(options: FabricOptions = {}): Promise<Fabric> {
+    let concurrency: number | undefined;
+    if (options.decisionConcurrency !== undefined) {
+      if (
+        typeof options.decisionConcurrency !== 'number' ||
+        !Number.isInteger(options.decisionConcurrency) ||
+        options.decisionConcurrency < 1 ||
+        options.decisionConcurrency > 32
+      ) {
+        throw new FabricError(2, '--decision-concurrency must be an integer from 1 to 32');
+      }
+      concurrency = options.decisionConcurrency;
+    }
     const profiles = options.decisionProfiles === undefined ? undefined : serializeProfiles(options.decisionProfiles);
     const env = profiles === undefined ? options.env : { ...(options.env ?? process.env), DECISION_PROFILES: profiles };
     const binary = options.binary ?? process.env.JEV_FABRIC_BIN ?? 'jev-fabric';
     const argv = ['--', 'serve'];
     if (options.timeoutMs !== undefined) argv.push('--timeout-ms', String(options.timeoutMs));
+    if (concurrency !== undefined && concurrency > 1) argv.push('--decision-concurrency', String(concurrency));
     const maxEvaluations = options.maxEvaluations ?? (options.maxTokens !== undefined ? 1 : undefined);
     if (maxEvaluations !== undefined) argv.push(String(maxEvaluations));
     if (options.maxTokens !== undefined) argv.push(String(options.maxTokens));
@@ -501,6 +523,12 @@ export class Fabric {
     const fabric = new Fabric(child, banner.ready, lines, exited, log);
     if (profiles !== undefined) {
       try { fabric.requireDecisionTargets(); } catch (error) {
+        await fabric.close();
+        throw error;
+      }
+    }
+    if (concurrency !== undefined && concurrency > 1) {
+      try { fabric.requireDecisionConcurrency(); } catch (error) {
         await fabric.close();
         throw error;
       }
@@ -715,6 +743,12 @@ export class Fabric {
   private requireDecisionTargets(): void {
     if (!this.ready.features?.includes('decision-targets')) {
       throw new FabricError(1, 'decision-targets requires an updated jev-fabric binary; update jev-fabric');
+    }
+  }
+
+  private requireDecisionConcurrency(): void {
+    if (!this.ready.features?.includes('decision-concurrency')) {
+      throw new FabricError(1, 'decision-concurrency requires an updated jev-fabric binary; update jev-fabric');
     }
   }
 

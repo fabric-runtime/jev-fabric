@@ -2,13 +2,15 @@
 //! dispatch (`auto`/`pooled`/`exec`), and serialized `serve` session
 //! (`src/jev/{credentials,http,jev,session,input,cli}.ts`).
 
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use jev_core::codec::{self, Json};
+use jev_core::decision::decision_core::Usage;
 use jev_core::jev_client::{self as policy, Client, EvalStep, Settings};
+use jev_core::jev_core::{Budget, ConcurrentBudget};
 use jev_core::jev_http::{self as http_policy, Transport};
-use jev_core::result::{fail, CoreResult};
+use jev_core::result::{fail, CoreResult, ErrInfo};
 use jev_core::text::{cp_length, trim};
 use jev_core::time as time_core;
 use jev_core::wire;
@@ -111,7 +113,7 @@ fn post_pooled(
     let ca = std::env::var("CURL_CA_BUNDLE").ok();
     let owned;
     let client = match cached_client {
-        Some(c) if ca.as_deref().unwrap_or("").is_empty() => c,
+        Some(c) if c.matches_ca_bundle(ca.as_deref()) => c,
         _ => {
             owned = HttpClient::new(ca.as_deref()).map_err(|_| false)?;
             &owned
@@ -362,30 +364,119 @@ pub fn evaluate_request(
     )
 }
 
-// ---- Serialized session client (`src/jev/session.ts`) -----------------------
+// ---- Session client (`src/jev/session.ts`, serialized N=1 or concurrent N>1) --
+
+struct SessionInner {
+    client: Client,
+    state: ConcurrentBudget,
+}
 
 pub struct JevSession {
-    inner: Mutex<Client>,
+    concurrency: u32,
+    inner: Mutex<SessionInner>,
+    slot_cv: Condvar,
+    cred_lock: Mutex<()>,
     #[cfg(feature = "http")]
     http: Option<HttpClient>,
 }
 
+struct SlotGuard<'a> {
+    session: &'a JevSession,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.state.release_slot();
+        self.session.slot_cv.notify_one();
+    }
+}
+
+impl crate::decision::decision::DecisionBudgetSink for JevSession {
+    fn try_reserve(&self) -> Option<Budget> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = g.state.try_reserve()?;
+        g.client.budget = g.state.budget;
+        Some(next)
+    }
+
+    fn abort_before_dispatch(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.state.abort_before_dispatch();
+        g.client.budget = g.state.budget;
+    }
+
+    fn account(&self, usage: Usage) -> (Budget, &'static str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let res = g.state.account_decision(usage);
+        g.client.budget = g.state.budget;
+        res
+    }
+
+    fn stop_budget(&self) -> Budget {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let b = g.state.stop_budget();
+        g.client.budget = b;
+        b
+    }
+}
+
 impl JevSession {
     pub fn new(client: Client) -> Self {
+        Self::with_concurrency(client, 1)
+    }
+
+    pub fn with_concurrency(client: Client, concurrency: u32) -> Self {
+        let concurrency = concurrency.clamp(1, jev_core::cli::DECISION_CONCURRENCY_MAX);
+        let state = ConcurrentBudget::new(concurrency, client.budget);
         #[cfg(feature = "http")]
-        let http = HttpClient::new(std::env::var("CURL_CA_BUNDLE").ok().as_deref()).ok();
+        let http = HttpClient::new_with_pool(
+            std::env::var("CURL_CA_BUNDLE").ok().as_deref(),
+            concurrency as usize,
+        )
+        .ok();
         Self {
-            inner: Mutex::new(client),
+            concurrency,
+            inner: Mutex::new(SessionInner { client, state }),
+            slot_cv: Condvar::new(),
+            cred_lock: Mutex::new(()),
             #[cfg(feature = "http")]
             http,
         }
     }
 
+    pub fn concurrency(&self) -> u32 {
+        self.concurrency
+    }
+
+    pub fn state_snapshot(&self) -> ConcurrentBudget {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).state
+    }
+
+    fn acquire_slot(&self, started: Instant, timeout_ms: u64) -> Option<SlotGuard<'_>> {
+        let deadline = started + Duration::from_millis(timeout_ms);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.state.try_acquire_slot() {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (next_g, _) = self
+                .slot_cv
+                .wait_timeout(g, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+        Some(SlotGuard { session: self })
+    }
+
     pub fn use_client<T>(&self, f: impl FnOnce(Client) -> (Client, T)) -> T {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = g.clone();
+        let taken = g.client.clone();
         let (next, out) = f(taken);
-        *g = next;
+        g.state.budget = next.budget;
+        g.client = next;
         out
     }
 
@@ -397,32 +488,152 @@ impl JevSession {
         provider: &str,
         credential: &str,
     ) -> CoreResult<String> {
-        self.use_client(|client| {
-            #[cfg(feature = "http")]
-            let (next, res) = evaluate_request(
-                scope_remaining,
-                client,
-                request_json,
-                cap,
-                provider,
-                credential,
-                self.http.as_ref(),
-            );
-            #[cfg(not(feature = "http"))]
-            let (next, res) = evaluate_request(
-                scope_remaining,
-                client,
-                request_json,
-                cap,
-                provider,
-                credential,
-            );
-            let encoded = match res {
-                Ok(v) => codec::encode(&v),
-                Err(e) => Err(e),
-            };
-            (next, encoded)
-        })
+        if self.concurrency == 1 {
+            return self.use_client(|client| {
+                #[cfg(feature = "http")]
+                let (next, res) = evaluate_request(
+                    scope_remaining,
+                    client,
+                    request_json,
+                    cap,
+                    provider,
+                    credential,
+                    self.http.as_ref(),
+                );
+                #[cfg(not(feature = "http"))]
+                let (next, res) = evaluate_request(
+                    scope_remaining,
+                    client,
+                    request_json,
+                    cap,
+                    provider,
+                    credential,
+                );
+                let encoded = match res {
+                    Ok(v) => codec::encode(&v),
+                    Err(e) => Err(e),
+                };
+                (next, encoded)
+            });
+        }
+
+        if !(1..=MAX_TIMEOUT).contains(&cap) {
+            return fail(2, "timeout must be an integer within the operation limit");
+        }
+        let base_settings = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client
+            .settings
+            .clone();
+        let ms = scope_remaining.min(cap).min(base_settings.timeout);
+        if ms == 0 {
+            return fail(124, "scope deadline expired before Jev evaluation");
+        }
+
+        let (endpoint, model, provider_key_env) = if provider.is_empty() {
+            (base_settings.endpoint.clone(), base_settings.model.clone(), None)
+        } else {
+            let r = policy::route(provider)?;
+            (
+                r.endpoint.to_string(),
+                policy::pick_model(&env_var("JEV_MODEL"), r.model).to_string(),
+                Some(r.key_env),
+            )
+        };
+
+        let request = match wire::request(request_json) {
+            Ok(r) => r,
+            Err(_) => return fail(1, "Invalid Jev request"),
+        };
+        let body = match wire::body(&request, &model) {
+            Ok(b) => b,
+            Err(_) => return fail(1, "Invalid Jev request model"),
+        };
+
+        let started = Instant::now();
+        let Some(_slot) = self.acquire_slot(started, ms) else {
+            return fail(1, "Jev request timed out before dispatch");
+        };
+
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state.try_reserve().is_none() {
+                return fail(1, "Jev budget exhausted");
+            }
+            g.client.budget = g.state.budget;
+        }
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= ms {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.state.abort_before_dispatch();
+            g.client.budget = g.state.budget;
+            return fail(1, "Jev request timed out before dispatch");
+        }
+        let cred_left = ms - elapsed;
+
+        let resolved = if !credential.is_empty() {
+            http_policy::check_credential(credential)
+        } else if let Some(key_env) = provider_key_env {
+            resolve_credential(&env_var(key_env), &base_settings.command, cred_left)
+        } else {
+            let _cred_guard = self.cred_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let current_key = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .client
+                .key
+                .clone();
+            let left = ms.saturating_sub(started.elapsed().as_millis() as u64);
+            let res = resolve_credential(&current_key, &base_settings.command, left);
+            if let Ok(ref valid_key) = res {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.client.key = valid_key.clone();
+            }
+            res
+        };
+        let resolved_key = match resolved {
+            Ok(k) => k,
+            Err(e) => {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.state.abort_before_dispatch();
+                g.client.budget = g.state.budget;
+                return Err(e);
+            }
+        };
+
+        let elapsed2 = started.elapsed().as_millis() as u64;
+        if elapsed2 >= ms {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.state.abort_before_dispatch();
+            g.client.budget = g.state.budget;
+            return fail(1, "Jev request timed out before dispatch");
+        }
+        let post_timeout = ms - elapsed2;
+
+        #[cfg(feature = "http")]
+        let raw = post_https(&endpoint, &resolved_key, &body, post_timeout, self.http.as_ref());
+        #[cfg(not(feature = "http"))]
+        let raw = post_https(&endpoint, &resolved_key, &body, post_timeout);
+
+        let bytes = raw?;
+        let text = codec::decode_utf8(&bytes)
+            .map_err(|_| ErrInfo::new(1, "Invalid UTF-8 Jev response"))?;
+        let reply = wire::reply(&text, &request)
+            .map_err(|_| ErrInfo::new(1, "Invalid typed Jev response"))?;
+        let (input, output) =
+            wire::reply_usage(&reply).map_err(|_| ErrInfo::new(1, "Invalid Jev usage"))?;
+
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let res = g.state.account_jev(input, output);
+            g.client.budget = g.state.budget;
+            res?;
+        }
+        codec::encode(&reply.value)
     }
 
     pub fn evaluate_decision_encoded(
@@ -432,26 +643,72 @@ impl JevSession {
         credential: &str,
         cap: u64,
     ) -> CoreResult<String> {
-        self.use_client(|client| {
-            #[cfg(feature = "http")]
-            let res = crate::decision::decision::evaluate_for(
-                scope_remaining,
-                client,
-                request_json,
+        if self.concurrency == 1 {
+            return self.use_client(|client| {
+                #[cfg(feature = "http")]
+                let res = crate::decision::decision::evaluate_for(
+                    scope_remaining,
+                    client,
+                    request_json,
+                    credential,
+                    cap,
+                    self.http.as_ref(),
+                );
+                #[cfg(not(feature = "http"))]
+                let res = crate::decision::decision::evaluate_for(
+                    scope_remaining,
+                    client,
+                    request_json,
+                    credential,
+                    cap,
+                );
+                crate::decision::decision::encoded(res)
+            });
+        }
+
+        let settings_timeout = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client
+            .settings
+            .timeout;
+        let bounded = cap.min(settings_timeout);
+        if !(1..=3_600_000).contains(&bounded) {
+            return fail(2, "timeout must be an integer within the operation limit");
+        }
+        let ms = scope_remaining.min(bounded);
+        if ms == 0 {
+            return fail(124, "scope deadline expired before decision");
+        }
+
+        let started = Instant::now();
+        let prepared = crate::decision::targets::resolve(request_json)?;
+        let Some(_slot) = self.acquire_slot(started, ms) else {
+            return fail(124, "decision deadline expired before credentials");
+        };
+
+        #[cfg(feature = "http")]
+        {
+            crate::decision::decision::evaluate_prepared_concurrent(
+                started,
+                ms,
+                &prepared,
                 credential,
-                cap,
+                self,
                 self.http.as_ref(),
-            );
-            #[cfg(not(feature = "http"))]
-            let res = crate::decision::decision::evaluate_for(
-                scope_remaining,
-                client,
-                request_json,
+            )
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            crate::decision::decision::evaluate_prepared_concurrent(
+                started,
+                ms,
+                &prepared,
                 credential,
-                cap,
-            );
-            crate::decision::decision::encoded(res)
-        })
+                self,
+            )
+        }
     }
 }
 

@@ -380,10 +380,19 @@ post-dispatch failures as `status:error` with its captures/accounting.
 
 ## Budgets, credentials and transport
 
-`jev` and `decide` share one session evaluation/token budget and run in arrival
-order on the same client. Zero evaluation or token limits, invalid
-preflight and credential failures cause no model dispatch. Each dispatched
-evaluation consumes a call; no HTTP call is automatically retried.
+`jev` and `decide` share one session evaluation/token budget. By default
+(`--decision-concurrency 1`), they run strictly one at a time in arrival order.
+With opt-in `--decision-concurrency N` (`1..32`, `decisionConcurrency` in
+TypeScript, `decision_concurrency` in Python, advertised by feature
+`decision-concurrency`), up to `N` calls execute concurrently inside one `serve`
+session: `max-evaluations` is reserved atomically before dispatch so call counts
+never overshoot, and new dispatches are gated on `budget.exhausted`,
+`tokens_used >= max_tokens`, or `unknown-usage` / transport errors. Note that
+when `N > 1`, up to `N - 1` calls already in flight at the moment another call
+hits token exhaustion or unknown usage may still complete and report their
+results. Zero evaluation or token limits, invalid preflight and credential
+failures cause no model dispatch. Each dispatched evaluation consumes a call; no
+HTTP call is automatically retried.
 
 Usage is extracted/accounted **before answer validation**, including a billed
 response whose answers are malformed. Anthropic input counts include fresh,
@@ -406,12 +415,15 @@ are resolved per evaluation, never cached in the shared Jev client, echoed or
 logged. They travel in request headers (or over private pipes to a credential
 command), never in process argv. Do not put credentials into persisted request examples.
 
-Decisions use Bun's `fetch`, one request per evaluation with no shared pool,
-and need no curl (0.8.1 ran the curl 7.82+ executable). `JEV_FABRIC_HTTP`
-selects only the legacy `jev` transport. Redirects are not followed (a 3xx is
-returned as is), environment proxies are ignored, HTTPS certificates and host
-names are verified (`CURL_CA_BUNDLE` may name the trust anchors), and a
-response over 16 MiB fails the transfer rather than being truncated.
+Decisions use the native `rustls` + `ring` HTTP client (`ureq`) with pooled
+keep-alive HTTPS connections within a `serve` session (sized to
+`--decision-concurrency`), and need no curl (0.8.1 ran the curl 7.82+
+executable). `JEV_FABRIC_HTTP` selects only the legacy `jev` transport.
+Credentials remain per-request headers (never stored on the pool or cookies),
+redirects are not followed (a 3xx is returned as is), environment proxies are
+ignored, HTTPS certificates and host names are verified (`CURL_CA_BUNDLE` may
+name the trust anchors), and a response over 16 MiB fails the transfer rather
+than being truncated.
 Plain HTTP requires `allowLocal:true` and exactly `127.0.0.1` or `[::1]`
 (optionally port 1..65535), not `localhost`, DNS aliases or other loopback
 spellings. Local APIs require the opt-in even with HTTPS. Anonymous bearer

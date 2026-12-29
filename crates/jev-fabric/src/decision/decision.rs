@@ -306,3 +306,175 @@ pub fn encoded((c, res): (Client, CoreResult<Json>)) -> (Client, CoreResult<Stri
     };
     (c, out)
 }
+
+/// Atomic budget callbacks for concurrent (`--decision-concurrency N > 1`)
+/// decision execution. Implementations synchronize access to the shared
+/// session `ConcurrentBudget`.
+pub trait DecisionBudgetSink {
+    /// Atomically reserve one evaluation slot from the shared budget before
+    /// credential resolution and dispatch. Returns `None` if exhausted/stopped.
+    fn try_reserve(&self) -> Option<Budget>;
+    /// Release an un-dispatched reservation after pre-dispatch failure.
+    fn abort_before_dispatch(&self);
+    /// Atomically account reported usage after dispatch and return the updated
+    /// budget snapshot and exhaustion reason.
+    fn account(&self, usage: Usage) -> (Budget, &'static str);
+    /// Atomically stop future dispatches after a transport/decode uncertainty.
+    fn stop_budget(&self) -> Budget;
+}
+
+/// Execute one decision concurrently against a shared session budget,
+/// validating and resolving targets offline before acquiring a slot.
+pub fn evaluate_prepared_concurrent(
+    started: Instant,
+    ms: u64,
+    prepared: &PreparedTarget,
+    credential: &str,
+    sink: &dyn DecisionBudgetSink,
+    #[cfg(feature = "http")] cached: Option<&HttpClient>,
+) -> CoreResult<String> {
+    if sink.try_reserve().is_none() {
+        return fail(1, "decision budget exhausted");
+    }
+
+    let elapsed = started.elapsed().as_millis() as u64;
+    if elapsed >= ms {
+        sink.abort_before_dispatch();
+        return fail(124, "decision deadline expired before credentials");
+    }
+    let left = ms - elapsed;
+    let cfg = &prepared.config;
+    let inherited = credential_env(&cfg.key_env);
+    let command = env_var("DECISION_CREDENTIAL_COMMAND");
+    let key = jev_policy::pick_model(credential, &inherited);
+    let anonymous = cfg.allow_local
+        && cfg.auth == "bearer"
+        && http_policy::is_local(&cfg.endpoint)
+        && key.is_empty()
+        && command.is_empty();
+    let resolved = if anonymous {
+        Ok(String::new())
+    } else {
+        jev::resolve_credential(key, &command, left)
+    };
+    let resolved_key = match resolved {
+        Ok(k) => k,
+        Err(e) => {
+            sink.abort_before_dispatch();
+            return Err(e);
+        }
+    };
+    let elapsed2 = started.elapsed().as_millis() as u64;
+    if elapsed2 >= ms {
+        sink.abort_before_dispatch();
+        return fail(124, "decision deadline expired before dispatch");
+    }
+    let dispatch_ms = ms - elapsed2;
+
+    let result = if cfg.api == "llama-cpp" {
+        #[cfg(feature = "http")]
+        let res = local::evaluate(
+            &prepared.request,
+            &cfg.provider,
+            &cfg.model,
+            &cfg.endpoint,
+            &resolved_key,
+            dispatch_ms,
+            cfg.allow_local,
+            cached,
+        );
+        #[cfg(not(feature = "http"))]
+        let res = local::evaluate(
+            &prepared.request,
+            &cfg.provider,
+            &cfg.model,
+            &cfg.endpoint,
+            &resolved_key,
+            dispatch_ms,
+            cfg.allow_local,
+        );
+        match res {
+            Err(e) => {
+                sink.stop_budget();
+                Err(e)
+            }
+            Ok(value) => {
+                let u = d::usage_of(wire::maybe_usage(
+                    field(&value, "usage"),
+                    "input_tokens",
+                    "output_tokens",
+                ));
+                let (next, reason) = sink.account(u);
+                Ok(d::decorate(d::status(value), next, reason))
+            }
+        }
+    } else {
+        let extra = wire::headers(&prepared.request, &cfg.provider, &cfg.api);
+        #[cfg(feature = "http")]
+        let response = http::exchange_with(
+            &cfg.endpoint,
+            &resolved_key,
+            &prepared.body,
+            dispatch_ms,
+            cfg.allow_local,
+            &cfg.auth,
+            &extra,
+            cached,
+        );
+        #[cfg(not(feature = "http"))]
+        let response = http::exchange_with(
+            &cfg.endpoint,
+            &resolved_key,
+            &prepared.body,
+            dispatch_ms,
+            cfg.allow_local,
+            &cfg.auth,
+            &extra,
+        );
+        match response {
+            Err(e) => {
+                sink.stop_budget();
+                Err(e)
+            }
+            Ok(ex) => {
+                let status = ex.status;
+                let text = codec::decode_utf8_with_limit(&ex.bytes, d::LIMIT);
+                let inner = match text {
+                    Err(e) => {
+                        sink.stop_budget();
+                        Err(e)
+                    }
+                    Ok(t) => {
+                        let usage = d::usage_of(wire::raw_usage(&t, &cfg.api));
+                        let reply = if (200..300).contains(&status) {
+                            wire::reply(
+                                &t,
+                                &prepared.request,
+                                &cfg.provider,
+                                &cfg.api,
+                                &cfg.model,
+                            )
+                        } else {
+                            fail(
+                                status as i32,
+                                format!("decision HTTP status {}", status),
+                            )
+                        };
+                        let (next, reason) = sink.account(usage);
+                        match reply {
+                            Ok(v) => Ok(d::decorate(d::status(v), next, reason)),
+                            Err(e) => Ok(d::decorate(
+                                d::invalid_response(cfg, &t, usage, &e),
+                                next,
+                                reason,
+                            )),
+                        }
+                    }
+                };
+                d::with_http_status(inner, status)
+            }
+        }
+    };
+
+    d::encode(&result?)
+}

@@ -20,7 +20,9 @@ use gdp_wired::ir::{
 };
 use gdp_wired::kernel::sum_machine;
 use gdp_wired::prelude::*;
+use jev_core::cli as cli_core;
 use jev_core::codec::Json;
+use jev_core::decision::decision_core::Usage;
 use jev_core::jev_client::{Client as JevClient, Settings as JevSettings};
 use jev_core::jev_core as jev_policy;
 use jev_core::serve as real;
@@ -1050,6 +1052,368 @@ fn lifetime_held() -> Agreement {
     Agreement::exhaustive(checked)
 }
 
+// ---- Decision concurrency bounds -------------------------------------------
+
+gdp_fun! {
+    crate = ::gdp_wired::ir;
+    pub fn DecisionConcurrencyBounds {
+        inputs { n: Nat }
+        returns {
+            accepted: bool = n >= 1 && n <= 32,
+        }
+        law zero_refused("zero decision concurrency is refused") {
+            n == 0 => !out.accepted
+        }
+        law over_32_refused("decision concurrency past 32 is refused") {
+            n > 32 => !out.accepted
+        }
+        law valid_accepted("1..32 decision concurrency is accepted") {
+            (n >= 1 && n <= 32) => out.accepted
+        }
+    }
+}
+
+gdp_fun! {
+    crate = ::gdp_wired::ir;
+    pub fn DecisionConcurrencyBoundsSloppy {
+        inputs { n: Nat }
+        returns {
+            accepted: bool = n >= 1 && n <= 33,
+        }
+        law over_32_refused("decision concurrency past 32 is refused") {
+            n > 32 => !out.accepted
+        }
+    }
+}
+
+fn concurrency_bounds_held() -> Agreement {
+    let mut checked = 0usize;
+    for n in 0..=40u64 {
+        let want = DecisionConcurrencyBounds::run(&DecisionConcurrencyBoundsInput { n }).accepted;
+        let got = cli_core::decision_concurrency_checked(&n.to_string()).is_ok();
+        if got != want {
+            return Agreement::fail(checked, format!("decision_concurrency_checked({n})"));
+        }
+        checked += 1;
+    }
+    for bad in ["", "-1", "+1", "1.5", " 2", "2 ", "abc", "999999999999"] {
+        if cli_core::decision_concurrency_checked(bad).is_ok() {
+            return Agreement::fail(checked, format!("accepted invalid concurrency {bad:?}"));
+        }
+        checked += 1;
+    }
+    Agreement::exhaustive(checked)
+}
+
+// ---- Concurrent decision session & shared budget ---------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, GdpChoice)]
+pub enum ConcurrentOp {
+    Dispatch = 0,
+    AbortPreDispatch = 1,
+    CompleteKnown = 2,
+    CompleteUnbounded = 3,
+}
+
+gdp_rule! {
+    crate = ::gdp_wired::ir;
+    pub rule ConcurrentDecisionSession {
+        params { concurrency: Nat, calls: Nat, limit: Nat }
+        inputs { op: ConcurrentOp, input: Nat, output: Nat }
+        state {
+            in_flight: Nat = 0,
+            remaining: Nat = calls,
+            evaluations: Nat = 0,
+            tokens: Nat = 0,
+            stopped: bool = false,
+        }
+        flags {
+            dispatches = op == ConcurrentOp::Dispatch
+                && in_flight < concurrency
+                && !stopped
+                && remaining > 0
+                && tokens < limit;
+            aborts = op == ConcurrentOp::AbortPreDispatch && in_flight > 0 && evaluations > 0;
+            completes_known = op == ConcurrentOp::CompleteKnown && in_flight > 0;
+            completes_unbounded = op == ConcurrentOp::CompleteUnbounded && in_flight > 0;
+            over = op == ConcurrentOp::CompleteKnown
+                && in_flight > 0
+                && (input > limit || output > limit || input + output > limit - tokens);
+            hits_limit = op == ConcurrentOp::CompleteKnown
+                && in_flight > 0
+                && !(input > limit || output > limit || input + output > limit - tokens)
+                && tokens + input + output >= limit;
+            restores = op == ConcurrentOp::AbortPreDispatch
+                && in_flight > 0
+                && evaluations > 0
+                && !stopped
+                && tokens < limit;
+        }
+        step {
+            in_flight = if dispatches {
+                in_flight + 1
+            } else if aborts || completes_known || completes_unbounded {
+                in_flight - 1
+            } else {
+                in_flight
+            };
+            remaining = if over || completes_unbounded {
+                0
+            } else if dispatches {
+                remaining - 1
+            } else if restores {
+                remaining + 1
+            } else {
+                remaining
+            };
+            evaluations = if dispatches {
+                evaluations + 1
+            } else if aborts {
+                evaluations - 1
+            } else {
+                evaluations
+            };
+            tokens = if over {
+                limit + 1
+            } else if completes_known {
+                tokens + input + output
+            } else {
+                tokens
+            };
+            stopped = stopped || over || hits_limit || completes_unbounded;
+        }
+        law bounded_in_flight("at most N decision calls execute concurrently") {
+            in_flight <= concurrency
+        }
+        law strict_call_cap("atomic pre-dispatch reservation never overshoots max-evaluations") {
+            remaining + evaluations <= calls
+        }
+        law in_flight_backed("every in-flight decision holds a reserved evaluation") {
+            in_flight <= evaluations
+        }
+        law tokens_capped("reported tokens never pass the limit except by the saturating step") {
+            tokens <= limit + 1
+        }
+        step_law reserve_before_dispatch("a new dispatch requires a free concurrency slot, a call left and tokens below limit") {
+            then { after.evaluations > evaluations => (in_flight < concurrency && !stopped && remaining > 0 && tokens < limit) }
+        }
+        step_law exhausted_gates_dispatch("an exhausted or stopped budget blocks all new dispatches") {
+            when { stopped || remaining == 0 || tokens >= limit }
+            then { after.evaluations <= evaluations }
+        }
+        step_law unbounded_stops_future("unknown usage or transport uncertainty stops all future dispatches") {
+            when { flag::completes_unbounded }
+            then { after.stopped && after.remaining == 0 }
+        }
+        step_law overshoot_stops_future("a reported token overshoot stops all future dispatches") {
+            when { flag::over }
+            then { after.stopped && after.remaining == 0 && after.tokens > limit }
+        }
+        step_law complete_no_refund("completion never refunds a call") {
+            when { flag::completes_known || flag::completes_unbounded }
+            then { after.remaining <= remaining && after.evaluations == evaluations }
+        }
+    }
+}
+
+gdp_rule! {
+    crate = ::gdp_wired::ir;
+    pub rule ConcurrentDecisionOverSlot {
+        params { concurrency: Nat, calls: Nat, limit: Nat }
+        inputs { op: ConcurrentOp, input: Nat, output: Nat }
+        state {
+            in_flight: Nat = 0,
+            remaining: Nat = calls,
+            evaluations: Nat = 0,
+            tokens: Nat = 0,
+            stopped: bool = false,
+        }
+        flags {
+            dispatches = op == ConcurrentOp::Dispatch && !stopped && remaining > 0 && tokens < limit;
+            aborts = op == ConcurrentOp::AbortPreDispatch && in_flight > 0 && evaluations > 0;
+            completes_known = op == ConcurrentOp::CompleteKnown && in_flight > 0;
+            completes_unbounded = op == ConcurrentOp::CompleteUnbounded && in_flight > 0;
+            over = op == ConcurrentOp::CompleteKnown
+                && in_flight > 0
+                && (input > limit || output > limit || input + output > limit - tokens);
+        }
+        step {
+            in_flight = if dispatches { in_flight + 1 } else if aborts || completes_known || completes_unbounded { in_flight - 1 } else { in_flight };
+            remaining = if over || completes_unbounded { 0 } else if dispatches { remaining - 1 } else { remaining };
+            evaluations = if dispatches { evaluations + 1 } else if aborts { evaluations - 1 } else { evaluations };
+            tokens = if over { limit + 1 } else if completes_known { tokens + input + output } else { tokens };
+            stopped = stopped || over || completes_unbounded;
+        }
+        law bounded_in_flight("at most N decision calls execute concurrently") {
+            in_flight <= concurrency
+        }
+    }
+}
+
+gdp_rule! {
+    crate = ::gdp_wired::ir;
+    pub rule ConcurrentDecisionNoReserve {
+        params { concurrency: Nat, calls: Nat, limit: Nat }
+        inputs { op: ConcurrentOp, input: Nat, output: Nat }
+        state {
+            in_flight: Nat = 0,
+            remaining: Nat = calls,
+            evaluations: Nat = 0,
+            tokens: Nat = 0,
+            stopped: bool = false,
+        }
+        flags {
+            dispatches = op == ConcurrentOp::Dispatch && in_flight < concurrency && !stopped && remaining > 0 && tokens < limit;
+            aborts = op == ConcurrentOp::AbortPreDispatch && in_flight > 0 && evaluations > 0;
+            completes_known = op == ConcurrentOp::CompleteKnown && in_flight > 0;
+            completes_unbounded = op == ConcurrentOp::CompleteUnbounded && in_flight > 0;
+            over = op == ConcurrentOp::CompleteKnown
+                && in_flight > 0
+                && (input > limit || output > limit || input + output > limit - tokens);
+        }
+        step {
+            in_flight = if dispatches { in_flight + 1 } else if aborts || completes_known || completes_unbounded { in_flight - 1 } else { in_flight };
+            remaining = if over || completes_unbounded { 0 } else { remaining };
+            evaluations = if dispatches { evaluations + 1 } else if aborts { evaluations - 1 } else { evaluations };
+            tokens = if over { limit + 1 } else if completes_known { tokens + input + output } else { tokens };
+            stopped = stopped || over || completes_unbounded;
+        }
+        law strict_call_cap("atomic pre-dispatch reservation never overshoots max-evaluations") {
+            remaining + evaluations <= calls
+        }
+    }
+}
+
+gdp_rule! {
+    crate = ::gdp_wired::ir;
+    pub rule ConcurrentDecisionIgnoreStopped {
+        params { concurrency: Nat, calls: Nat, limit: Nat }
+        inputs { op: ConcurrentOp, input: Nat, output: Nat }
+        state {
+            in_flight: Nat = 0,
+            remaining: Nat = calls,
+            evaluations: Nat = 0,
+            tokens: Nat = 0,
+            stopped: bool = false,
+        }
+        flags {
+            dispatches = op == ConcurrentOp::Dispatch && in_flight < concurrency && remaining > 0;
+            aborts = op == ConcurrentOp::AbortPreDispatch && in_flight > 0 && evaluations > 0;
+            completes_known = op == ConcurrentOp::CompleteKnown && in_flight > 0;
+            completes_unbounded = op == ConcurrentOp::CompleteUnbounded && in_flight > 0;
+            over = op == ConcurrentOp::CompleteKnown
+                && in_flight > 0
+                && (input > limit || output > limit || input + output > limit - tokens);
+            hits_limit = op == ConcurrentOp::CompleteKnown
+                && in_flight > 0
+                && !(input > limit || output > limit || input + output > limit - tokens)
+                && tokens + input + output >= limit;
+        }
+        step {
+            in_flight = if dispatches { in_flight + 1 } else if aborts || completes_known || completes_unbounded { in_flight - 1 } else { in_flight };
+            remaining = if over || completes_unbounded { 0 } else if dispatches { remaining - 1 } else { remaining };
+            evaluations = if dispatches { evaluations + 1 } else if aborts { evaluations - 1 } else { evaluations };
+            tokens = if over { limit + 1 } else if completes_known { tokens + input + output } else { tokens };
+            stopped = stopped || over || hits_limit || completes_unbounded;
+        }
+        step_law exhausted_gates_dispatch("an exhausted or stopped budget blocks all new dispatches") {
+            when { stopped || remaining == 0 || tokens >= limit }
+            then { after.evaluations <= evaluations }
+        }
+    }
+}
+
+fn concurrent_decision_held() -> Agreement {
+    let mut r = Rng::new(79);
+    let ops = [
+        ConcurrentOp::Dispatch,
+        ConcurrentOp::Dispatch,
+        ConcurrentOp::AbortPreDispatch,
+        ConcurrentOp::CompleteKnown,
+        ConcurrentOp::CompleteUnbounded,
+    ];
+    let mut checked = 0usize;
+    for _ in 0..500 {
+        let concurrency = (r.next(6) + 1) as u32;
+        let calls = r.next(10) as u64;
+        let limit = r.next(40) as u64;
+        let mut rule = ConcurrentDecisionSession::new(ConcurrentDecisionSessionParams {
+            concurrency: concurrency as u64,
+            calls,
+            limit,
+        })
+        .unwrap();
+        let mut cb = jev_policy::ConcurrentBudget::new(concurrency, jev_policy::budget(calls, limit));
+
+        for _ in 0..24 {
+            let op = ops[r.next(ops.len())];
+            let input = r.next(25) as u64;
+            let output = r.next(25) as u64;
+
+            match op {
+                ConcurrentOp::Dispatch => {
+                    if cb.try_acquire_slot() {
+                        if cb.try_reserve().is_none() {
+                            cb.release_slot();
+                        }
+                    }
+                }
+                ConcurrentOp::AbortPreDispatch => {
+                    if cb.in_flight > 0 && cb.budget.evaluations > 0 {
+                        cb.abort_before_dispatch();
+                        cb.release_slot();
+                    }
+                }
+                ConcurrentOp::CompleteKnown => {
+                    if cb.in_flight > 0 {
+                        let _ = cb.account_decision(Usage::Known { input, output });
+                        cb.release_slot();
+                    }
+                }
+                ConcurrentOp::CompleteUnbounded => {
+                    if cb.in_flight > 0 {
+                        if r.next(2) == 0 {
+                            let _ = cb.account_decision(Usage::Unknown);
+                        } else {
+                            let _ = cb.stop_budget();
+                        }
+                        cb.release_slot();
+                    }
+                }
+            }
+
+            rule.step(ConcurrentDecisionSessionInput { op, input, output })
+                .unwrap();
+            checked += 1;
+            let st = rule.state();
+            if st.in_flight != cb.in_flight as u64
+                || st.remaining != cb.budget.remaining
+                || st.evaluations != cb.budget.evaluations
+                || st.tokens != cb.budget.tokens
+                || st.stopped != cb.stopped
+            {
+                return Agreement::fail(
+                    checked,
+                    format!(
+                        "ConcurrentBudget mismatch on {op:?}: rule=({},{},{},{},{}) real=({},{},{},{},{})",
+                        st.in_flight,
+                        st.remaining,
+                        st.evaluations,
+                        st.tokens,
+                        st.stopped,
+                        cb.in_flight,
+                        cb.budget.remaining,
+                        cb.budget.evaluations,
+                        cb.budget.tokens,
+                        cb.stopped
+                    ),
+                );
+            }
+        }
+    }
+    Agreement::ok(checked)
+}
+
 pub fn entries() -> Vec<Entry> {
     let (hub_m, hub_laws, hub_steps) = hub_spec(HubBugs::default());
     let broken_hub = |what: &'static str, bug: HubBugs| {
@@ -1113,6 +1477,52 @@ pub fn entries() -> Vec<Entry> {
             vec![held(
                 "the real Rust JevSession (each evaluation handed the client the last returned)",
                 jev_held,
+            )],
+        ),
+        Entry::decisions(
+            "serve",
+            "decision concurrency bounds",
+            DecisionConcurrencyBounds::machine(),
+            DecisionConcurrencyBounds::laws(),
+            vec![Broken::decision(
+                "a decision concurrency of 33 accepted",
+                DecisionConcurrencyBoundsSloppy::machine(),
+                DecisionConcurrencyBoundsSloppy::laws().remove(0),
+            )],
+            vec![held_exhaustive(
+                "Cli.decision_concurrency_checked on 0..40 and malformed strings",
+                concurrency_bounds_held,
+            )],
+        ),
+        Entry::rule(
+            "serve",
+            "concurrent decision session",
+            ConcurrentDecisionSession::machine(),
+            ConcurrentDecisionSession::laws(),
+            ConcurrentDecisionSession::step_laws(),
+            vec![
+                Broken::rule(
+                    "a concurrent session that ignores the slot bound",
+                    ConcurrentDecisionOverSlot::machine(),
+                    ConcurrentDecisionOverSlot::laws(),
+                    ConcurrentDecisionOverSlot::step_laws(),
+                ),
+                Broken::rule(
+                    "a concurrent session that dispatches without reserving a call",
+                    ConcurrentDecisionNoReserve::machine(),
+                    ConcurrentDecisionNoReserve::laws(),
+                    ConcurrentDecisionNoReserve::step_laws(),
+                ),
+                Broken::rule(
+                    "a concurrent session that ignores token or unknown-usage exhaustion",
+                    ConcurrentDecisionIgnoreStopped::machine(),
+                    ConcurrentDecisionIgnoreStopped::laws(),
+                    ConcurrentDecisionIgnoreStopped::step_laws(),
+                ),
+            ],
+            vec![held(
+                "jev_core::jev_core::ConcurrentBudget over 500 randomized concurrent schedules",
+                concurrent_decision_held,
             )],
         ),
         Entry::decisions(

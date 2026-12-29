@@ -39,6 +39,17 @@ describe.concurrent('serve session', () => {
     const g = await serve(fx, s, [], { JEV_FABRIC_TIMEOUT_MS: '5000' });
     expect(g.banner.ready.timeoutMs).toBe(5000);
     await g.close();
+    // Opt-in --decision-concurrency is advertised in features, omitted from ready at default 1, and reported when > 1.
+    expect(caps.features).toContain('decision-concurrency');
+    const c1 = await serve(fx, s, ['--decision-concurrency', '1', '3', '500']);
+    expectLine(c1.bannerRaw, banner(3600000, 3, 500), 'std');
+    await c1.close();
+    const c4 = await serve(fx, s, ['--decision-concurrency', '4', '--timeout-ms', '60000', '3', '500']);
+    expect(c4.banner.ready).toMatchObject({ timeoutMs: 60000, maxEvaluations: 3, maxTokens: 500, decisionConcurrency: 4 });
+    await c4.close();
+    const c32 = await serve(fx, s, ['--timeout-ms', '60000', '--decision-concurrency', '32', '2']);
+    expect(c32.banner.ready).toMatchObject({ timeoutMs: 60000, maxEvaluations: 2, maxTokens: 100000, decisionConcurrency: 32 });
+    await c32.close();
   });
 
   test("'-- serve' and 'serve' are the same session; argv reaches the child verbatim", async () => {
@@ -63,6 +74,12 @@ describe.concurrent('serve session', () => {
       [['-1'], {}, 2, 'unknown option; use -- before a literal command'],
       [['--timeout-ms', '0'], {}, 2, timeout],
       [['--timeout-ms', '86400001'], {}, 2, timeout],
+      [['--decision-concurrency'], {}, 2, '--decision-concurrency must be an integer from 1 to 32'],
+      [['--decision-concurrency', '0'], {}, 2, '--decision-concurrency must be an integer from 1 to 32'],
+      [['--decision-concurrency', '33'], {}, 2, '--decision-concurrency must be an integer from 1 to 32'],
+      [['--decision-concurrency', '-1'], {}, 2, '--decision-concurrency must be an integer from 1 to 32'],
+      [['--decision-concurrency', '1.5'], {}, 2, '--decision-concurrency must be an integer from 1 to 32'],
+      [['--decision-concurrency', '2', '--decision-concurrency', '4'], {}, 2, 'specify --decision-concurrency only once'],
       [['--stdin'], {}, 2, '--stdin is supported once, for exec only'],
       [['--label', 'x'], {}, 2, '--label is supported for start only'],
       [[], { JEV_FABRIC_TIMEOUT_MS: 'bad' }, 2, timeout],

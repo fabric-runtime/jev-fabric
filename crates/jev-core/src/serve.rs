@@ -133,18 +133,64 @@ pub fn budget(args: &[String]) -> CoreResult<(u32, u32)> {
     }
 }
 
+pub fn serve_options(args: &[String]) -> CoreResult<(u32, u32, u32)> {
+    let (concurrency, rest) = if args.first().map(String::as_str) == Some("--decision-concurrency") {
+        let Some(raw) = args.get(1) else {
+            return fail(2, cli::DECISION_CONCURRENCY_ERROR);
+        };
+        (cli::decision_concurrency_checked(raw)?, &args[2..])
+    } else {
+        (cli::DECISION_CONCURRENCY_DEFAULT, args)
+    };
+    let (calls, tokens) = budget(rest)?;
+    Ok((concurrency, calls, tokens))
+}
+
 pub fn banner(version: &str, platform: &str, timeout: u64, calls: u32, tokens: u32) -> String {
-    format!(
-        "{{\"ready\":{{\"protocol\":{},\"version\":{},\"timeoutMs\":{},\"maxEvaluations\":{},\"maxTokens\":{},\"store\":{},\"platform\":{},\"features\":{}}}}}",
-        PROTOCOL,
-        quote(version),
+    banner_with_concurrency(
+        version,
+        platform,
         timeout,
         calls,
         tokens,
-        store_core::VERSION,
-        quote(platform),
-        cli::features_json()
+        cli::DECISION_CONCURRENCY_DEFAULT,
     )
+}
+
+pub fn banner_with_concurrency(
+    version: &str,
+    platform: &str,
+    timeout: u64,
+    calls: u32,
+    tokens: u32,
+    decision_concurrency: u32,
+) -> String {
+    if decision_concurrency <= cli::DECISION_CONCURRENCY_DEFAULT {
+        format!(
+            "{{\"ready\":{{\"protocol\":{},\"version\":{},\"timeoutMs\":{},\"maxEvaluations\":{},\"maxTokens\":{},\"store\":{},\"platform\":{},\"features\":{}}}}}",
+            PROTOCOL,
+            quote(version),
+            timeout,
+            calls,
+            tokens,
+            store_core::VERSION,
+            quote(platform),
+            cli::features_json()
+        )
+    } else {
+        format!(
+            "{{\"ready\":{{\"protocol\":{},\"version\":{},\"timeoutMs\":{},\"maxEvaluations\":{},\"maxTokens\":{},\"decisionConcurrency\":{},\"store\":{},\"platform\":{},\"features\":{}}}}}",
+            PROTOCOL,
+            quote(version),
+            timeout,
+            calls,
+            tokens,
+            decision_concurrency,
+            store_core::VERSION,
+            quote(platform),
+            cli::features_json()
+        )
+    }
 }
 
 // ---- Requests ---------------------------------------------------------------

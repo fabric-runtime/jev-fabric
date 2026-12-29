@@ -331,7 +331,7 @@ try {
 bun install --frozen-lockfile
 bun run typecheck                # tests, scripts, examples, and the TypeScript client
 bun run test:unit                # cargo test -p jev-core -p jev-fabric
-bun run laws                     # cargo run --release -p jev-laws (303 native Rust gdp-wired laws)
+bun run laws                     # cargo run --release -p jev-laws (321 native Rust gdp-wired laws)
 bun run test:conformance         # builds Rust binary, then runs the full black-box suite
 bun run test                     # all of the above + docs/laws.md freshness check
 ```

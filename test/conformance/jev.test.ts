@@ -4,8 +4,10 @@
 // `decide` against a local plain-HTTP fake server on 127.0.0.1 (allowLocal).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { Fixture, expectOut, readIf, run, script, serve } from './harness.ts';
+import { Fabric, FabricError } from '../../clients/typescript/jev-fabric.ts';
+import { BIN, Fixture, expectOut, readIf, run, script, serve } from './harness.ts';
 
 const fx = new Fixture('jev');
 const KEY = 'SYNTHETIC_KEY_FOR_CONFORMANCE';
@@ -22,6 +24,8 @@ let serial = 0;
 // The local decision endpoint: plain HTTP on exact 127.0.0.1, never anything else.
 interface Seen { method: string; path: string; headers: Record<string, string>; body: string }
 const seen: Seen[] = [];
+const inflightByTag = new Map<string, { cur: number; max: number }>();
+const barriers = new Map<string, { needed: number; waiters: (() => void)[] }>();
 const decision = (model = 'local-model', usage: unknown = { input_tokens: 3, output_tokens: 1 }) =>
   JSON.stringify({ model, answers: { q: { type: 'noul', noul: 0.75 } }, ...(usage === null ? {} : { usage }) });
 const server: ReturnType<typeof Bun.serve> = Bun.serve({
@@ -35,6 +39,61 @@ const server: ReturnType<typeof Bun.serve> = Bun.serve({
     if (path.startsWith('/status/')) return new Response('{"error":{"type":"rate_limit","opaque":9007199254740993}}', { status: Number(path.slice(8)) });
     if (path.startsWith('/redirect')) return Response.redirect(`http://127.0.0.1:${server.port}/target`, 302);
     if (path.startsWith('/nousage')) return new Response(decision('local-model', null));
+    if (path.startsWith('/delay/')) {
+      const parts = path.split('/');
+      const ms = Number(parts[2] ?? '100');
+      const tag = parts[3] ?? 'default';
+      const stat = inflightByTag.get(tag) ?? { cur: 0, max: 0 };
+      stat.cur += 1;
+      if (stat.cur > stat.max) stat.max = stat.cur;
+      inflightByTag.set(tag, stat);
+      try {
+        await Bun.sleep(ms);
+        return new Response(JSON.stringify({
+          model: 'local-model',
+          answers: { q: { type: 'noul', noul: 0.75 } },
+          usage: { input_tokens: 3, output_tokens: 1 },
+          opaque: 9007199254740993,
+          tag,
+        }));
+      } finally {
+        stat.cur -= 1;
+      }
+    }
+    if (path.startsWith('/barrier/')) {
+      const parts = path.split('/');
+      const needed = Number(parts[2] ?? '2');
+      const tag = parts[3] ?? 'default';
+      const stat = inflightByTag.get(tag) ?? { cur: 0, max: 0 };
+      stat.cur += 1;
+      if (stat.cur > stat.max) stat.max = stat.cur;
+      inflightByTag.set(tag, stat);
+      let b = barriers.get(tag);
+      if (!b) {
+        b = { needed, waiters: [] };
+        barriers.set(tag, b);
+      }
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`barrier ${tag} timed out`)), 4000);
+          b!.waiters.push(() => { clearTimeout(timer); resolve(); });
+          if (b!.waiters.length >= b!.needed) {
+            const ws = b!.waiters.splice(0, b!.waiters.length);
+            for (const w of ws) w();
+          }
+        });
+        return new Response('{"model":"local-model","answers":{"q":{"type":"noul","noul":0.75}},"usage":{"input_tokens":3,"output_tokens":1},"exact":9007199254740993}');
+      } finally {
+        stat.cur -= 1;
+      }
+    }
+    if (path.startsWith('/tokens/')) {
+      const parts = path.split('/');
+      const tok = Number(parts[2] ?? '10');
+      const delay = Number(parts[3] ?? '0');
+      if (delay > 0) await Bun.sleep(delay);
+      return new Response(decision('local-model', { input_tokens: tok, output_tokens: 0 }));
+    }
     if (path.startsWith('/slow')) {
       await Bun.sleep(3000);
       return new Response(decision());
@@ -557,5 +616,181 @@ describe.concurrent('decide against a local fake endpoint (http://127.0.0.1, all
     const { code, err } = await c.close();
     expect([code, err]).toEqual([0, '']);
     for (const raw of c.rawById.values()) expect(raw).not.toContain(REQUEST_KEY);
+  });
+
+  test('serve default (N=1) serializes decide calls 1-by-1', async () => {
+    const s = fx.store();
+    const c = await serve(fx, s, ['3', '1000'], env());
+    const tag = `n1-${serial++}`;
+    const replies = await Promise.all([
+      c.send({ id: 1, op: 'decide', request: local(`/delay/120/${tag}`) }),
+      c.send({ id: 2, op: 'decide', request: local(`/delay/120/${tag}`) }),
+      c.send({ id: 3, op: 'decide', request: local(`/delay/120/${tag}`) }),
+    ]);
+    expect(replies.every(r => r.ok && r.result.status === 'ok')).toBe(true);
+    expect(inflightByTag.get(tag)?.max).toBe(1);
+    expect(await c.close()).toEqual({ code: 0, err: '' });
+  });
+
+  test('serve --decision-concurrency N runs up to N decide calls concurrently with exact lossless JSON', async () => {
+    const s = fx.store();
+    const c = await serve(fx, s, ['--decision-concurrency', '4', '4', '1000'], env());
+    expect(c.banner.ready.decisionConcurrency).toBe(4);
+    const tag = `barrier4-${serial++}`;
+    // All 4 must enter the server concurrently for the barrier to release.
+    const replies = await Promise.all([
+      c.send({ id: 'd1', op: 'decide', request: local(`/barrier/4/${tag}`) }),
+      c.send({ id: 'd2', op: 'decide', request: local(`/barrier/4/${tag}`) }),
+      c.send({ id: 'd3', op: 'decide', request: local(`/barrier/4/${tag}`) }),
+      c.send({ id: 'd4', op: 'decide', request: local(`/barrier/4/${tag}`) }),
+    ]);
+    expect(replies.map(r => r.id)).toEqual(['d1', 'd2', 'd3', 'd4']);
+    for (const r of replies) {
+      expect(r.ok).toBe(true);
+      expect(r.result.status).toBe('ok');
+      expect(r.result.rawJson).toContain('"exact":9007199254740993');
+    }
+    expect(inflightByTag.get(tag)?.max).toBe(4);
+    expect(await c.close()).toEqual({ code: 0, err: '' });
+
+    // Concurrency bound N=2 caps active in-flight calls at 2 even when 6 are queued.
+    const c2 = await serve(fx, s, ['--decision-concurrency', '2', '6', '1000'], env());
+    const capTag = `cap2-${serial++}`;
+    const capReplies = await Promise.all(
+      Array.from({ length: 6 }, (_, i) => c2.send({ id: i + 1, op: 'decide', request: local(`/delay/100/${capTag}`) })),
+    );
+    expect(capReplies.every(r => r.ok && r.result.status === 'ok')).toBe(true);
+    expect(inflightByTag.get(capTag)?.max).toBe(2);
+    expect(await c2.close()).toEqual({ code: 0, err: '' });
+  });
+
+  test('serve --decision-concurrency strictly enforces max-evaluations with zero overshoot', async () => {
+    const s = fx.store();
+    const c = await serve(fx, s, ['--decision-concurrency', '8', '3', '10000'], env());
+    const tag = `strictcap-${serial++}`;
+    const replies = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => c.send({ id: i + 1, op: 'decide', request: local(`/delay/80/${tag}`) })),
+    );
+    const ok = replies.filter(r => r.ok);
+    const denied = replies.filter(r => !r.ok);
+    expect(ok.length).toBe(3);
+    expect(denied.length).toBe(9);
+    for (const d of denied) {
+      expect(d.error).toEqual({ code: 1, message: 'decision budget exhausted' });
+    }
+    expect(hits(`/delay/80/${tag}`).length).toBe(3);
+    expect(await c.close()).toEqual({ code: 0, err: '' });
+  });
+
+  test('serve --decision-concurrency gates new dispatches on token exhaustion and unknown-usage', async () => {
+    const s = fx.store();
+    // Token cap 5, concurrency 2, max-evaluations 10.
+    // Two fast calls returning 6 tokens each exhaust the token budget; queued/later calls must be gated.
+    const c = await serve(fx, s, ['--decision-concurrency', '2', '10', '5'], env());
+    const tokPath = `/tokens/6/60/gate-${serial++}`;
+    const batch = await Promise.all(
+      Array.from({ length: 6 }, (_, i) => c.send({ id: i + 1, op: 'decide', request: local(tokPath) })),
+    );
+    const okCount = batch.filter(r => r.ok).length;
+    expect(okCount).toBeGreaterThanOrEqual(1);
+    expect(okCount).toBeLessThanOrEqual(2);
+    expect(batch.some(r => r.ok && r.result.budget.exhausted && r.result.budget.reason === 'reported-token-limit')).toBe(true);
+    const denied = batch.filter(r => !r.ok);
+    expect(denied.length).toBe(6 - okCount);
+    for (const d of denied) expect(d.error).toEqual({ code: 1, message: 'decision budget exhausted' });
+    // Any subsequent call is also gated immediately.
+    const after = await c.send({ id: 99, op: 'decide', request: local(tokPath) });
+    expect(after).toEqual({ id: 99, ok: false, error: { code: 1, message: 'decision budget exhausted' } });
+    expect(hits(tokPath).length).toBe(okCount);
+    expect(await c.close()).toEqual({ code: 0, err: '' });
+
+    // Unknown-usage gating: at most N (2) calls already in flight may hit the server; later calls are gated.
+    const c2 = await serve(fx, s, ['--decision-concurrency', '2', '10', '10000'], env());
+    const nuPath = `/nousage/gate-${serial++}`;
+    const nuBatch = await Promise.all(
+      Array.from({ length: 6 }, (_, i) => c2.send({ id: i + 1, op: 'decide', request: local(nuPath) })),
+    );
+    const nuOk = nuBatch.filter(r => r.ok);
+    expect(nuOk.length).toBeGreaterThanOrEqual(1);
+    expect(nuOk.length).toBeLessThanOrEqual(2);
+    expect(nuOk.some(r => r.result.budget.exhausted && r.result.budget.reason === 'unknown-usage')).toBe(true);
+    expect(hits(nuPath).length).toBe(nuOk.length);
+    expect(await c2.send({ id: 100, op: 'decide', request: local(nuPath) }))
+      .toEqual({ id: 100, ok: false, error: { code: 1, message: 'decision budget exhausted' } });
+    expect(await c2.close()).toEqual({ code: 0, err: '' });
+  });
+
+  test('serve --decision-concurrency runs legacy jev concurrently with singleflight credential caching', async () => {
+    const j = jevEnv({ ...withCommand, CURL_DELAY: '120' });
+    const s = fx.store();
+    const c = await serve(fx, s, ['--decision-concurrency', '4', '4', '1000'], j.env);
+    const replies = await Promise.all([
+      c.send({ id: 1, op: 'jev', request: noul }),
+      c.send({ id: 2, op: 'jev', request: noul }),
+      c.send({ id: 3, op: 'jev', request: noul }),
+      c.send({ id: 4, op: 'jev', request: noul }),
+    ]);
+    expect(replies.every(r => r.ok)).toBe(true);
+    expect(await c.send({ id: 5, op: 'jev', request: noul }))
+      .toEqual({ id: 5, ok: false, error: { code: 1, message: 'Jev budget exhausted' } });
+    expect(await c.close()).toEqual({ code: 0, err: '' });
+    expect(j.curls().length).toBe(4);
+    expect(j.credentials()).toBe('x');
+  });
+
+  test('serve pools keep-alive connections across decide calls', async () => {
+    let connections = 0;
+    let requests = 0;
+    const keepAliveServer = createServer((req, res) => {
+      requests += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'keep-alive' });
+        res.end(decision());
+      });
+    });
+    keepAliveServer.on('connection', () => { connections += 1; });
+    await new Promise<void>(resolve => keepAliveServer.listen(0, '127.0.0.1', resolve));
+    const addr = keepAliveServer.address() as { port: number };
+    try {
+      const s = fx.store();
+      const c = await serve(fx, s, ['--decision-concurrency', '2', '6', '1000'], env());
+      const req = {
+        provider: 'custom', api: 'system-one', endpoint: `http://127.0.0.1:${addr.port}/pool`, model: 'm', allowLocal: true,
+        state: 's', questions: { q: { type: 'boolean', instructions: 'x' } },
+      };
+      for (let i = 1; i <= 6; i++) {
+        const res = await c.send({ id: i, op: 'decide', request: req });
+        expect(res.ok && res.result.status === 'ok').toBe(true);
+      }
+      expect(await c.close()).toEqual({ code: 0, err: '' });
+      expect(requests).toBe(6);
+      expect(connections).toBeLessThanOrEqual(2);
+    } finally {
+      keepAliveServer.close();
+    }
+  });
+
+  test('TypeScript Fabric client supports decisionConcurrency', async () => {
+    for (const bad of [0, 33, -1, 1.5, Number.NaN]) {
+      await expect(Fabric.open({ binary: BIN, env: env(), decisionConcurrency: bad })).rejects.toThrow(FabricError);
+    }
+    const f1 = await Fabric.open({ binary: BIN, env: env(), decisionConcurrency: 1, maxEvaluations: 1 });
+    expect(f1.ready.decisionConcurrency).toBeUndefined();
+    expect(f1.ready.features).toContain('decision-concurrency');
+    expect(await f1.close()).toBe(0);
+
+    const tag = `ts-barrier-${serial++}`;
+    const f4 = await Fabric.open({ binary: BIN, env: env(), decisionConcurrency: 4, maxEvaluations: 4, maxTokens: 1000 });
+    expect(f4.ready.decisionConcurrency).toBe(4);
+    const results = await Promise.all([
+      f4.decide(local(`/barrier/4/${tag}`) as any),
+      f4.decide(local(`/barrier/4/${tag}`) as any),
+      f4.decide(local(`/barrier/4/${tag}`) as any),
+      f4.decide(local(`/barrier/4/${tag}`) as any),
+    ]);
+    expect(results.every(r => r.status === 'ok')).toBe(true);
+    expect(inflightByTag.get(tag)?.max).toBe(4);
+    expect(await f4.close()).toBe(0);
   });
 });

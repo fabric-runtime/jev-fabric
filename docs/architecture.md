@@ -62,7 +62,7 @@ formal-proof crate (`crates/jev-laws`) using
 Because `crates/jev-core` is `#![no_std]` with zero dependencies, the Rust
 compiler enforces purity structurally: policy code cannot perform IO, read
 clocks, touch the filesystem, or spawn threads.
-`cargo run --release -p jev-laws` (also `bun run laws`) proves all 303 pure
+`cargo run --release -p jev-laws` (also `bun run laws`) proves all 321 pure
 policy laws natively in Rust with
 [gdp-wired](https://github.com/monotykamary/gdp-wired) (`gdp-wired-solver` +
 zero-solver-trust `gdp-wired-kernel`), refutes broken variants, and checks

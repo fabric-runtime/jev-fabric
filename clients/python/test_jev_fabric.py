@@ -8,6 +8,7 @@ native/tests/clients.test.ts runs this file as part of the native suite.
 import os
 import json
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 import shutil
 import sys
@@ -184,14 +185,104 @@ class FabricTest(unittest.TestCase):
         self.assertIn("serve deadline expired", caught.exception.message)
         self.assertEqual(fabric.close(), 124)
 
+    def test_decision_concurrency_validation_and_parallel_execution(self):
+        for bad in [0, 33, -1, True, False, 1.5, "4"]:
+            with self.assertRaises(FabricError) as caught:
+                self.open(decision_concurrency=bad)
+            self.assertEqual(caught.exception.code, 2)
+
+        with self.open(decision_concurrency=1, max_evaluations=1) as fabric:
+            self.assertIn("decision-concurrency", fabric.ready["features"])
+            self.assertNotIn("decisionConcurrency", fabric.ready)
+
+        barrier = threading.Barrier(4, timeout=5)
+        lock = threading.Lock()
+        stats = {"cur": 0, "max": 0, "hits": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                with lock:
+                    stats["hits"] += 1
+                    stats["cur"] += 1
+                    stats["max"] = max(stats["max"], stats["cur"])
+                try:
+                    if self.path == "/barrier":
+                        barrier.wait()
+                    else:
+                        time.sleep(0.08)
+                    body = json.dumps({
+                        "model": "local-py",
+                        "answers": {"q": {"type": "noul", "noul": 0.75}},
+                        "usage": {"input_tokens": 2, "output_tokens": 1},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    with lock:
+                        stats["cur"] -= 1
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def req(path):
+                return {
+                    "provider": "custom",
+                    "api": "system-one",
+                    "endpoint": f"http://127.0.0.1:{port}{path}",
+                    "model": "m",
+                    "allowLocal": True,
+                    "state": "s",
+                    "questions": {"q": {"type": "boolean", "instructions": "x"}},
+                }
+
+            with self.open(decision_concurrency=4, max_evaluations=4, max_tokens=1000) as fabric:
+                self.assertEqual(fabric.ready["decisionConcurrency"], 4)
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(lambda _: fabric.decide(req("/barrier")), range(4)))
+                self.assertEqual(len(results), 4)
+                self.assertTrue(all(r["status"] == "ok" for r in results))
+                self.assertEqual(stats["max"], 4)
+
+            # Strict max_evaluations enforcement under concurrency (no overshoot).
+            stats["hits"] = 0
+            with self.open(decision_concurrency=4, max_evaluations=2, max_tokens=1000) as fabric:
+                def call_one(_):
+                    try:
+                        return ("ok", fabric.decide(req("/delay")))
+                    except FabricError as err:
+                        return ("err", err.message)
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    outcomes = list(pool.map(call_one, range(6)))
+                ok = [o for o in outcomes if o[0] == "ok"]
+                errs = [o for o in outcomes if o[0] == "err"]
+                self.assertEqual(len(ok), 2)
+                self.assertEqual(len(errs), 4)
+                self.assertTrue(all(m == "decision budget exhausted" for _, m in errs))
+                self.assertEqual(stats["hits"], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 # A deterministic protocol peer, not a provider simulator: no network or credentials.
 # Also used by native/tests/decision-target-clients.test.ts.
 FAKE_DECISION_PEER = r'''
 import json, os, sys, time
-features = ["decisions"] + ([] if os.environ.get("OLD_PEER") else ["decision-targets"])
+features = ["decisions"] + ([] if os.environ.get("OLD_PEER") else ["decision-targets", "decision-concurrency"])
 args = sys.argv[3:]
-if args[:1] == ["--timeout-ms"]:
+while args[:1] in (["--timeout-ms"], ["--decision-concurrency"]):
     args = args[2:]
 remaining = int(args[0]) if args else 2
 ready = dict(protocol=2, version="fake", store=1, platform="fake", features=features,
@@ -518,6 +609,10 @@ class DecisionTargetTest(unittest.TestCase):
             self.assertEqual(f.capabilities()["wire"]["id"], 3)
         with self.assertRaisesRegex(FabricError, "decision-targets.*update"):
             self.open(env={"OLD_PEER": "1"}, decision_profiles={"version": 1, "profiles": {}})
+        with self.assertRaisesRegex(FabricError, "decision-concurrency.*update"):
+            self.open(env={"OLD_PEER": "1"}, decision_concurrency=4)
+        with self.open(env={"OLD_PEER": "1"}, decision_concurrency=1):
+            pass
 
 
 if __name__ == "__main__":

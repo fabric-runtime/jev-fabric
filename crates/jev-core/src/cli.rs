@@ -30,6 +30,7 @@ pub const FEATURES: &[&str] = &[
     "decision-targets",
     "gemini-decisions",
     "decision-media",
+    "decision-concurrency",
 ];
 
 pub fn platform_of(os: &str, arch: &str) -> String {
@@ -87,7 +88,7 @@ usage: jev-fabric -- <command>
   follow [--timeout-ms N] <id> [after-sequence] (live JSONL events)
   watch [--timeout-ms N] <id> <literal>
   wait [--timeout-ms N] <id> | stop <id>
-  serve [--timeout-ms N] [max-evaluations [max-tokens]] (JSONL session on stdin/stdout)
+  serve [--timeout-ms N] [--decision-concurrency N] [max-evaluations [max-tokens]] (JSONL session on stdin/stdout)
   capabilities (version, protocol, store format, platform and features, as JSON)
   update (reinstall the latest release via curl | sh)
 Defaults: work 1h, Jev 30s, wait 30s, follow 30s, watch 5s; start and serve allow up to 24h.
@@ -102,12 +103,17 @@ pub const UPDATE_COMMAND: &str =
 pub const UPDATE_TIMEOUT: u64 = 600_000;
 
 pub const CWD_MAX: usize = 4096;
+pub const DECISION_CONCURRENCY_DEFAULT: u32 = 1;
+pub const DECISION_CONCURRENCY_MAX: u32 = 32;
+pub const DECISION_CONCURRENCY_ERROR: &str =
+    "--decision-concurrency must be an integer from 1 to 32";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Launch {
     pub label: String,
     pub cwd: String,
     pub pipe: bool,
+    pub decision_concurrency: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +212,30 @@ fn pipe_once(allowed: bool, previous: bool, value: &str) -> CoreResult<bool> {
     }
 }
 
+pub fn decision_concurrency_checked(raw: &str) -> CoreResult<u32> {
+    if !is_ascii_digits(raw) {
+        return fail(2, DECISION_CONCURRENCY_ERROR);
+    }
+    match time::read_u32(raw) {
+        Some(n) if (1..=DECISION_CONCURRENCY_MAX).contains(&n) => Ok(n),
+        _ => fail(2, DECISION_CONCURRENCY_ERROR),
+    }
+}
+
+fn decision_concurrency_once(
+    allowed: bool,
+    previous: Option<u32>,
+    value: &str,
+) -> CoreResult<u32> {
+    if !allowed {
+        return fail(2, "--decision-concurrency is supported for serve only");
+    }
+    if previous.is_some() {
+        return fail(2, "specify --decision-concurrency only once");
+    }
+    decision_concurrency_checked(value)
+}
+
 struct Options {
     args: Vec<String>,
     timeout: Option<u64>,
@@ -214,6 +244,7 @@ struct Options {
     label: Option<String>,
     cwd: Option<String>,
     pipe: bool,
+    decision_concurrency: Option<u32>,
 }
 
 fn parse_options(
@@ -221,6 +252,7 @@ fn parse_options(
     allow_input: bool,
     allow_label: bool,
     allow_cwd: bool,
+    allow_concurrency: bool,
     limit: u64,
 ) -> CoreResult<Options> {
     let mut timeout: Option<u64> = None;
@@ -228,6 +260,7 @@ fn parse_options(
     let mut cwd: Option<String> = None;
     let mut pipe = false;
     let mut input = false;
+    let mut decision_concurrency: Option<u32> = None;
     let mut i = 0usize;
     loop {
         let Some(first) = args.get(i) else {
@@ -239,6 +272,7 @@ fn parse_options(
                 label,
                 cwd,
                 pipe,
+                decision_concurrency,
             });
         };
         let value = args.get(i + 1);
@@ -248,6 +282,24 @@ fn parse_options(
                     return fail(2, "--timeout-ms requires milliseconds");
                 };
                 timeout = Some(unique(timeout, time::parse(v, limit)?)?);
+                i += 2;
+            }
+            "--decision-concurrency" => {
+                let Some(v) = value else {
+                    return fail(
+                        2,
+                        if allow_concurrency {
+                            DECISION_CONCURRENCY_ERROR
+                        } else {
+                            "--decision-concurrency is supported for serve only"
+                        },
+                    );
+                };
+                decision_concurrency = Some(decision_concurrency_once(
+                    allow_concurrency,
+                    decision_concurrency,
+                    v,
+                )?);
                 i += 2;
             }
             "--label" => {
@@ -286,6 +338,7 @@ fn parse_options(
                     label,
                     cwd,
                     pipe,
+                    decision_concurrency,
                 });
             }
             s if s.starts_with('-') => {
@@ -300,6 +353,7 @@ fn parse_options(
                     label,
                     cwd,
                     pipe,
+                    decision_concurrency,
                 });
             }
         }
@@ -476,11 +530,13 @@ pub fn parse(raw_args: &[String]) -> CoreResult<Plan> {
     }
     let is_exec = command == "exec";
     let is_start = command == "start";
+    let is_serve = command == "serve";
     let o = parse_options(
         rest,
         is_exec,
         is_start,
         is_exec || is_start,
+        is_serve,
         max_timeout(command),
     )?;
     match command.as_str() {
@@ -493,7 +549,10 @@ pub fn parse(raw_args: &[String]) -> CoreResult<Plan> {
             args: o.args,
             timeout: o.timeout,
             input: false,
-            launch: Launch::default(),
+            launch: Launch {
+                decision_concurrency: o.decision_concurrency,
+                ..Launch::default()
+            },
         }),
         _ => parse_launch(
             command,
@@ -505,6 +564,7 @@ pub fn parse(raw_args: &[String]) -> CoreResult<Plan> {
                 label: o.label.unwrap_or_default(),
                 cwd: o.cwd.unwrap_or_default(),
                 pipe: o.pipe,
+                decision_concurrency: None,
             },
         ),
     }
@@ -574,6 +634,15 @@ pub fn canonical(
                 vec!["events".to_string()]
             }
         }
+        "serve" => {
+            let mut out = vec!["serve".to_string(), t];
+            if let Some(n) = l.decision_concurrency {
+                out.push("--decision-concurrency".to_string());
+                out.push(format!("{}", n));
+            }
+            out.extend(args.iter().cloned());
+            out
+        }
         _ => {
             let mut out = vec![command.to_string(), t];
             out.extend(args.iter().cloned());
@@ -588,5 +657,75 @@ pub fn default_timeout(command: &str) -> DefaultLimit {
         "wait" | "follow" => DefaultLimit::Wait,
         "watch" => DefaultLimit::Watch,
         _ => DefaultLimit::Work,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn decision_concurrency_validation() {
+        assert_eq!(decision_concurrency_checked("1").unwrap(), 1);
+        assert_eq!(decision_concurrency_checked("32").unwrap(), 32);
+        for bad in ["0", "33", "-1", "+2", "1.5", " 2", "", "abc", "9999999999"] {
+            assert_eq!(
+                decision_concurrency_checked(bad).unwrap_err().code,
+                2,
+                "expected reject for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_parses_decision_concurrency_in_any_option_order() {
+        let p1 = parse(&s(&["serve", "--decision-concurrency", "8", "10", "500"])).unwrap();
+        let Plan::Timed {
+            command,
+            args,
+            timeout,
+            launch,
+            ..
+        } = p1
+        else {
+            panic!("expected timed serve");
+        };
+        assert_eq!(command, "serve");
+        assert_eq!(timeout, None);
+        assert_eq!(launch.decision_concurrency, Some(8));
+        assert_eq!(args, s(&["10", "500"]));
+        assert_eq!(
+            canonical("serve", &args, 60_000, false, &launch),
+            s(&["serve", "60000", "--decision-concurrency", "8", "10", "500"])
+        );
+
+        let p2 = parse(&s(&[
+            "serve",
+            "--timeout-ms",
+            "5000",
+            "--decision-concurrency",
+            "4",
+        ]))
+        .unwrap();
+        let Plan::Timed { timeout, launch, .. } = p2 else {
+            panic!("expected timed serve");
+        };
+        assert_eq!(timeout, Some(5000));
+        assert_eq!(launch.decision_concurrency, Some(4));
+
+        // Duplicate, missing value, out of range, and non-serve commands fail with code 2.
+        for bad in [
+            &["serve", "--decision-concurrency"][..],
+            &["serve", "--decision-concurrency", "0"][..],
+            &["serve", "--decision-concurrency", "33"][..],
+            &["serve", "--decision-concurrency", "2", "--decision-concurrency", "4"][..],
+            &["exec", "--decision-concurrency", "4", "/bin/echo"][..],
+        ] {
+            assert_eq!(parse(&s(bad)).unwrap_err().code, 2, "expected error for {bad:?}");
+        }
     }
 }

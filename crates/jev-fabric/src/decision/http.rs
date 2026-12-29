@@ -11,7 +11,7 @@ fn send_pooled(req: &policy::DecisionHttpRequest, cached: Option<&HttpClient>) -
     let ca = std::env::var("CURL_CA_BUNDLE").ok();
     let owned;
     let client = match cached {
-        Some(c) if ca.as_deref().unwrap_or("").is_empty() => c,
+        Some(c) if c.matches_ca_bundle(ca.as_deref()) => c,
         _ => {
             owned = HttpClient::new(ca.as_deref())
                 .map_err(|_| jev_core::result::ErrInfo::new(1, policy::TRANSPORT_FAILED))?;

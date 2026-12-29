@@ -297,13 +297,19 @@ class Fabric:
     ``timeout_ms`` bounds the whole session (default: the CLI work default, one
     hour; at most 86400000). ``max_evaluations`` and ``max_tokens`` bound Jev
     calls for the whole session (defaults: 1 evaluation, 100000 reported
-    tokens, as for ``jev``). ``binary`` defaults to ``$JEV_FABRIC_BIN`` or
+    tokens, as for ``jev``). ``decision_concurrency`` (1..32, default 1) opts
+    into concurrent ``decide`` / ``jev`` execution within the session:
+    ``max_evaluations`` is reserved atomically before dispatch, while up to
+    ``N - 1`` already-in-flight calls may complete after token exhaustion or
+    unknown usage. ``binary`` defaults to ``$JEV_FABRIC_BIN`` or
     ``jev-fabric`` on PATH.
 
     The object is safe to share between threads, and their calls overlap:
     a background thread matches each response to its request by id. Writes,
     closes and stops of one session child apply in the order they were sent;
-    ``jev`` calls run one at a time. Closing the session stops its children.
+    ``jev`` and ``decide`` calls run one at a time by default, or up to
+    ``decision_concurrency`` concurrently when opted in. Closing the session
+    stops its children.
     """
 
     def __init__(
@@ -313,10 +319,14 @@ class Fabric:
         timeout_ms: Optional[int] = None,
         max_evaluations: Optional[int] = None,
         max_tokens: Optional[int] = None,
+        decision_concurrency: Optional[int] = None,
         env: Optional[Mapping[str, str]] = None,
         cwd: Optional[str] = None,
         decision_profiles: Optional[DecisionProfiles] = None,
     ) -> None:
+        if decision_concurrency is not None:
+            if type(decision_concurrency) is not int or not 1 <= decision_concurrency <= 32:
+                raise FabricError(2, "--decision-concurrency must be an integer from 1 to 32")
         profiles = None if decision_profiles is None else _serialize_profiles(decision_profiles)
         if profiles is not None:
             env = dict(os.environ if env is None else env)
@@ -325,6 +335,8 @@ class Fabric:
         argv = [executable, "--", "serve"]
         if timeout_ms is not None:
             argv += ["--timeout-ms", str(timeout_ms)]
+        if decision_concurrency is not None and decision_concurrency > 1:
+            argv += ["--decision-concurrency", str(decision_concurrency)]
         if max_tokens is not None and max_evaluations is None:
             max_evaluations = 1
         if max_evaluations is not None:
@@ -357,6 +369,15 @@ class Fabric:
         if profiles is not None:
             try:
                 self._require_decision_targets()
+            except FabricError:
+                self.close()
+                self._reader.join()
+                self._process.stdout.close()
+                self._process.stderr.close()
+                raise
+        if decision_concurrency is not None and decision_concurrency > 1:
+            try:
+                self._require_decision_concurrency()
             except FabricError:
                 self.close()
                 self._reader.join()
@@ -516,6 +537,10 @@ class Fabric:
     def _require_decision_targets(self) -> None:
         if "decision-targets" not in self.ready.get("features", []):
             raise FabricError(1, "decision-targets requires an updated jev-fabric binary; update jev-fabric")
+
+    def _require_decision_concurrency(self) -> None:
+        if "decision-concurrency" not in self.ready.get("features", []):
+            raise FabricError(1, "decision-concurrency requires an updated jev-fabric binary; update jev-fabric")
 
     def resolve_decision(self, request: Json) -> DecisionResolution:
         """Resolve routing offline; name credentials without retrieving them."""

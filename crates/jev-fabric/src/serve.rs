@@ -80,14 +80,18 @@ struct Session {
 }
 
 impl Session {
-    fn new(settings: Settings, client: jev_core::jev_client::Client) -> Arc<Self> {
+    fn new(
+        settings: Settings,
+        client: jev_core::jev_client::Client,
+        decision_concurrency: u32,
+    ) -> Arc<Self> {
         let mut reaper = settings.self_argv.clone();
         reaper.push("--RTS".to_string());
         reaper.push("__session-reaper".to_string());
         Arc::new(Self {
             settings,
             started: Instant::now(),
-            jev: JevSession::new(client),
+            jev: JevSession::with_concurrency(client, decision_concurrency),
             state: Mutex::new(SessionState {
                 hub: Hub::new(),
                 children: HashMap::new(),
@@ -855,7 +859,7 @@ fn fatal(e: &ErrInfo) -> i32 {
 }
 
 pub fn serve(timeout: u64, args: &[String]) -> i32 {
-    let (calls, tokens) = match core::budget(args) {
+    let (decision_concurrency, calls, tokens) = match core::serve_options(args) {
         Ok(b) => b,
         Err(e) => return fatal(&e),
     };
@@ -893,13 +897,15 @@ pub fn serve(timeout: u64, args: &[String]) -> i32 {
             platform: platform.clone(),
         },
         client,
+        decision_concurrency,
     );
-    session.println(&core::banner(
+    session.println(&core::banner_with_concurrency(
         cli_core::VERSION,
         &platform,
         timeout,
         calls,
         tokens,
+        decision_concurrency,
     ));
 
     let reader_session = Arc::clone(&session);

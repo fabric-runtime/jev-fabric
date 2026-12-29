@@ -18,7 +18,7 @@ child literally.
 ## Check the install
 
 ```bash
-jev-fabric -- --version        # 0.11.6-native (Rust 1.101.0; darwin-arm64)
+jev-fabric -- --version        # 0.12.0-native (Rust 1.101.0; darwin-arm64)
 jev-fabric -- capabilities     # {"version":…,"protocol":2,"store":1,"platform":…,"features":[…]}
 ```
 
@@ -142,8 +142,9 @@ schema, limits and patterns (including choosing among more than 255 options).
 Legacy `jev` stays strict and unchanged. For multi-provider decisions use
 `decision-providers` (offline registered presets, not live availability),
 `validate-decision request.json` (offline schema check), then an **authorized**
-`decide [--timeout-ms N] request.json [max-tokens]`. Each decision is its own
-HTTPS request, not the pooled legacy connection.
+`decide [--timeout-ms N] request.json [max-tokens]`. Inside `serve`, `decide`
+shares the session's pooled keep-alive HTTPS transport (with per-request
+ephemeral credentials and strict TLS/no-redirect/no-proxy isolation).
 
 For model changes, use `resolve-decision [--profile NAME | --provider PROVIDER
 --model MODEL] request.json` first: full routing/adapter preflight without key
@@ -185,12 +186,21 @@ for supported image adapters, options, credentials and client examples.
 
 When code (not you, turn by turn) makes many calls, one `serve` session beats
 repeated CLI invocations: one Jev client, so the shared `jev`/`decide` call/token
-budget spans the session. Legacy Jev caches its credential and keeps TLS warm;
-`decide` resolves ephemeral credentials and makes its own request per dispatch.
+budget spans the session and keep-alive HTTPS connections stay warm. Legacy Jev
+caches its credential; `decide` resolves ephemeral credentials per dispatch.
 
 ```bash
-jev-fabric -- serve --timeout-ms 600000 20 50000   # 10 min, ≤20 Jev calls, ≤50000 tokens
+jev-fabric -- serve --timeout-ms 600000 20 50000                          # 10 min, ≤20 calls, ≤50000 tokens (serialized, N=1)
+jev-fabric -- serve --timeout-ms 600000 --decision-concurrency 8 100 500000  # opt-in up to 8 concurrent decide/jev calls
 ```
+
+By default `--decision-concurrency` is `1` (strictly serialized). Opting into
+`--decision-concurrency N` (`1..32`; `decisionConcurrency` in TypeScript,
+`decision_concurrency` in Python; feature `decision-concurrency`) executes up
+to `N` `decide` / `jev` calls concurrently while atomically reserving
+`max-evaluations` before dispatch (no call-count overshoot) and gating new
+dispatches on token exhaustion or `unknown-usage` (up to `N - 1` already-in-flight
+calls may still complete).
 
 Write one JSON request per line; read one response per line and match it by
 `id`: requests run concurrently, so responses can arrive out of order.

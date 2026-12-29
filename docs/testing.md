@@ -6,7 +6,7 @@ Four layers, each checking something the others can't:
 bun install --frozen-lockfile
 bun run typecheck          # tsc over test/, scripts/, the TypeScript client, and examples
 bun run test:unit          # cargo test -p jev-core -p jev-fabric
-bun run laws               # cargo run --release -p jev-laws (303 native Rust gdp-wired laws)
+bun run laws               # cargo run --release -p jev-laws (321 native Rust gdp-wired laws)
 bun run test:conformance   # builds build/rust/jev-fabric, then runs test/conformance against it
 bun run test               # all four, plus a check that docs/laws.md is current
 ```
@@ -29,7 +29,7 @@ directly in-process beside the real Rust code in `crates/jev-core` and
 `crates/jev-fabric`.
 
 `cargo run --release -p jev-laws` (or `bun run laws`) prints one row per item
-and ends with `ALL LAWS PROVEN` only when all 303 rows hold (~6 s).
+and ends with `ALL LAWS PROVEN` only when all 321 rows hold (~6 s).
 [Laws](laws.md) lists them; `cargo run --release -p jev-laws -- --doc`
 (`bun run laws:doc`) regenerates that page from the same entries, and CI fails
 if `docs/laws.md` is stale.
@@ -61,7 +61,7 @@ JEV_FABRIC_BIN=build/rust/jev-fabric python3 clients/python/test_jev_fabric.py
 
 ## CI
 
-`.github/workflows/ci.yml` runs typecheck, Rust unit tests, all 303 native Rust
+`.github/workflows/ci.yml` runs typecheck, Rust unit tests, all 321 native Rust
 `gdp-wired` laws, `docs/laws.md` freshness, conformance/Windows suites, the
 Python client suite, and a 6-target `cargo-portable` cross-build + ABI audit
 (`darwin`/`linux`/`win32` × `arm64`/`x64`) on every push and pull request.

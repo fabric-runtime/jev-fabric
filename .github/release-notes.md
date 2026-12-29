@@ -1,5 +1,12 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.12.0
+
+- **Opt-in concurrent decision execution (`--decision-concurrency N`)**: `jev-fabric -- serve` now accepts `--decision-concurrency N` (`1..32`, default `1`, feature `decision-concurrency`, TypeScript `decisionConcurrency`, Python `decision_concurrency`). Default `N = 1` remains 100% backwards-compatible and strictly serialized.
+- **Strict call-count enforcement & exhaustion gating**: When `N > 1`, up to `N` `decide` / `jev` calls execute concurrently with atomic pre-dispatch `max-evaluations` reservation (no call-count overshoot) and gating of new dispatches on `budget.exhausted`, `tokens_used >= max_tokens`, or `unknown-usage` / transport errors (up to `N - 1` already-in-flight calls may complete after token exhaustion or unknown usage).
+- **Pooled keep-alive HTTPS reuse for `decide`**: Reuses `ureq` + `rustls` + `ring` keep-alive connection pools sized to `--decision-concurrency` across `decide` and `jev` calls (including with `CURL_CA_BUNDLE`), preserving TLS verification, no-redirect/no-proxy SSRF boundaries, per-request credential isolation, atomic JSONL framing, 16 MiB caps, and lossless exact-decimal `rawJson`.
+- **Native `gdp-wired` formal proofs (321 rows)**: Added kernel-checked `DecisionConcurrencyBounds` and `ConcurrentDecisionSession` laws held in-process against `jev-core` (`ConcurrentBudget`) alongside unit, conformance, TypeScript, and Python client tests.
+
 ## Changes in 0.11.6
 
 - Build with Rust 1.101.0 and Cargo. Cross-build and audit all six targets with cargo-portable 0.11.0. Source builds no longer require Prism Forge.

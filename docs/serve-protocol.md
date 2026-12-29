@@ -4,7 +4,8 @@
 language. One session holds one Jev client (its call and token budget, its
 cached legacy credential and warm pooled HTTPS connection), one deadline, and
 the session children it spawned. Additive `decide` shares the evaluation/token
-budget but uses ephemeral credentials and its own HTTPS request, not that pool.
+budget and pooled keep-alive HTTPS transport (with per-request ephemeral
+credentials and full TLS/SSRF isolation).
 Every other operation reuses the CLI's contracts: the receipts, job records and
 monitor records are the same JSON the CLI prints.
 
@@ -17,12 +18,13 @@ vocabulary (lifetimes, verbs, records) is in [Shell composition](composition.md)
 ## Session
 
 ```sh
-jev-fabric -- serve [--timeout-ms N] [max-evaluations [max-tokens]]
+jev-fabric -- serve [--timeout-ms N] [--decision-concurrency N] [max-evaluations [max-tokens]]
 ```
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--timeout-ms N` | `JEV_FABRIC_TIMEOUT_MS`, else 1 hour | Deadline for the whole session, 1..86400000 ms (24 hours) |
+| `--decision-concurrency N` | 1 | Opt-in concurrent `decide`/`jev` slots in this session, 1..32 (feature `decision-concurrency`). Omitted from `ready` at default 1; reported as `decisionConcurrency` when `> 1` |
 | `max-evaluations` | 1 | Shared `jev` + `decide` evaluations for the whole session. `0` disables both |
 | `max-tokens` | 100000 | Shared reported token budget; `0` prevents evaluation dispatch |
 
@@ -94,8 +96,15 @@ distinct `id`.
   accepted by its stdin. A `stop` of that child takes effect after every write and
   close that arrived before it has started, without waiting for a write the child
   is not reading (that write then fails).
-- `jev` and `decide` share the session's one client and budget, so they run one
-  at a time, in arrival order. Other requests do not wait for them.
+- `jev` and `decide` share the session's one client and budget. By default
+  (`--decision-concurrency 1`), they run one at a time, in arrival order. When
+  opted in with `--decision-concurrency N` (`2..32`, feature
+  `decision-concurrency`), up to `N` `decide` / `jev` evaluations execute
+  concurrently: `max-evaluations` is reserved atomically before dispatch (no
+  call-count overshoot), and new dispatches are gated on `budget.exhausted`,
+  `tokens_used >= max_tokens`, or `unknown-usage`/transport errors (up to
+  `N - 1` already-in-flight calls may still complete after token exhaustion or
+  unknown usage). Other requests never wait for them.
 - `validate`, `validateDecision`, `decisionProviders` and `capabilities` are
   offline operations answered at once, in arrival order.
 - There is no other ordering between requests. A client that sends one request
@@ -254,11 +263,15 @@ and starts a task for every other
 request; each task prints its own response. Each response line is written
 whole, in one write, so lines never interleave.
 
-`jev` runs inside the session process, on one Jev client that takes its calls
-one at a time, in order. Its credential is resolved on the first call and
-cached in that client, and HTTPS keeps its pooled TLS connection between
-calls. `decide` threads the same client/budget but resolves its own
-ephemeral credential and uses the private decision transport.
+`jev` runs inside the session process on the session's client and shared budget.
+Its credential is resolved on the first call and cached in that client, and
+HTTPS keeps pooled keep-alive TLS connections (`rustls` + `ring`) between calls.
+`decide` shares the same evaluation/token budget and pooled keep-alive HTTPS
+transport (sized to `--decision-concurrency`), while resolving its own
+ephemeral per-request credential and preserving no-redirect, no-proxy, and
+strict TLS/loopback rules. By default (`--decision-concurrency 1`), `jev` and
+`decide` serialize 1-by-1; with `--decision-concurrency N` (`2..32`), up to `N`
+calls run in parallel with atomic pre-dispatch `max-evaluations` reservation.
 
 `read`, `write`, `closeInput`, `list` with `"scope":"session"` and `spawn` run in
 process (for durable jobs as for session children): `read` opens its own reader on the child's rolling spool, so it never
