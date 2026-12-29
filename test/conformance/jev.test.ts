@@ -38,7 +38,7 @@ const server: ReturnType<typeof Bun.serve> = Bun.serve({
     seen.push({ method: request.method, path, headers, body: await request.text() });
     if (path.startsWith('/status/')) return new Response('{"error":{"type":"rate_limit","opaque":9007199254740993}}', { status: Number(path.slice(8)) });
     if (path.startsWith('/redirect')) return Response.redirect(`http://127.0.0.1:${server.port}/target`, 302);
-    if (path.startsWith('/nousage')) return new Response(decision('local-model', null));
+    if (path.startsWith('/nousage') || path.startsWith('/unknown-usage-gate/')) return new Response(decision('local-model', null));
     if (path.startsWith('/delay/')) {
       const parts = path.split('/');
       const ms = Number(parts[2] ?? '100');
@@ -706,7 +706,7 @@ describe.concurrent('decide against a local fake endpoint (http://127.0.0.1, all
 
     // Unknown-usage gating: at most N (2) calls already in flight may hit the server; later calls are gated.
     const c2 = await serve(fx, s, ['--decision-concurrency', '2', '10', '10000'], env());
-    const nuPath = `/nousage/gate-${serial++}`;
+    const nuPath = `/unknown-usage-gate/${serial++}`;
     const nuBatch = await Promise.all(
       Array.from({ length: 6 }, (_, i) => c2.send({ id: i + 1, op: 'decide', request: local(nuPath) })),
     );
