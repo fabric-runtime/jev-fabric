@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.12.1
+
+- Recheck all 321 native process and decision laws with [gdp-wired v0.76.0](https://github.com/monotykamary/gdp-wired/tree/v0.76.0).
+
 ## Changes in 0.12.0
 
 - **Opt-in concurrent decision execution (`--decision-concurrency N`)**: `jev-fabric -- serve` now accepts `--decision-concurrency N` (`1..32`, default `1`, feature `decision-concurrency`, TypeScript `decisionConcurrency`, Python `decision_concurrency`). Default `N = 1` remains 100% backwards-compatible and strictly serialized.
