@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.12.2
+
+- Recheck all 321 native process and decision laws with [gdp-wired v0.77.0](https://github.com/monotykamary/gdp-wired/tree/v0.77.0) (with `reflex-v2-champion` and `DagCert` v1.2 solver/kernel upgrades; ~3% faster full law suite on Linux x86_64: 7.83 s vs 8.08 s median).
+
 ## Changes in 0.12.1
 
 - Recheck all 321 native process and decision laws with [gdp-wired v0.76.0](https://github.com/monotykamary/gdp-wired/tree/v0.76.0).
