@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+#endif
+
 #if defined(__APPLE__) && defined(__has_feature)
 #if __has_feature(address_sanitizer)
 const char *__asan_default_options(void) {
@@ -15,6 +21,11 @@ const char *__asan_default_options(void) {
 #endif
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    (void)_setmode(_fileno(stderr), _O_BINARY);
+#endif
     jev_proc_install_signal_scope();
 
     size_t n = argc > 1 ? (size_t)(argc - 1) : 0u;

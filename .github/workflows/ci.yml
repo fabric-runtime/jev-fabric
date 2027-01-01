@@ -36,7 +36,7 @@ jobs:
           sh scripts/smoke.sh build/c/jev-fabric
           bun run build:asan
           UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 JEV_FABRIC_BIN=build/c/jev-fabric-asan \
-            bun test test/conformance test/c/vertical.test.ts
+            bun test --max-concurrency=4 --timeout=30000 test/conformance test/c/vertical.test.ts
           UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 JEV_FABRIC_BIN=build/c/jev-fabric-asan \
             python3 clients/python/test_jev_fabric.py
 

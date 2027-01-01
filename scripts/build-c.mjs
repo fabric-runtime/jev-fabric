@@ -318,6 +318,10 @@ if (opts.target && cc.kind === "clang") {
   args.push(`--target=${opts.target}`);
 }
 
+if (isWin || (opts.target && opts.target.includes("windows"))) {
+  args.push("-D_CRT_SECURE_NO_WARNINGS");
+}
+
 args.push(
   `-DJEV_COMPILER_LABEL="${label}"`,
   '-DMBEDTLS_CONFIG_FILE="jev_mbedtls_config.h"',
