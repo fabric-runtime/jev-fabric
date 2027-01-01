@@ -1,11 +1,11 @@
 # Architecture
 
-One native Rust executable owns processes, observations, Jev and multi-provider
-decisions. It is built as a single standalone binary (~1.5 MB) with
-[Forge](https://forge.prismsdk.dev/) and `cargo-portable` across macOS
-(arm64/x64/universal), static musl Linux (x64/arm64), and Windows (x64/arm64):
-there is no daemon, no Node, Bun or Python to install, and no dependency on a
-particular agent harness.
+One native ISO C23 executable owns processes, observations, Jev and multi-provider
+decisions. It is built as a single standalone binary (~1.3 MB, sub-second cold
+builds with [FTLC](https://rysana.com/ftlc) on Linux/macOS arm64, and portable
+ISO C23 with Clang on macOS x64/universal and Windows x64/arm64): there is no
+daemon, no Node, Bun or Python to install, and no dependency on a particular
+agent harness.
 
 ```text
  shell / agent tool call              Python / TypeScript / any language
@@ -37,37 +37,35 @@ particular agent harness.
   failing command cannot end the session. See the [protocol](serve-protocol.md),
   the shared [vocabulary](composition.md) and the thin clients in `clients/`.
 
-## Workspace crates
+## C23 Module Layout
 
-Each concern splits cleanly into a `#![no_std]` + `alloc` pure policy crate
-(`crates/jev-core`, zero external dependencies) and an IO driver crate
-(`crates/jev-fabric`), verified directly in-process by a dev-only native Rust
-formal-proof crate (`crates/jev-laws`) using
-[gdp-wired](https://github.com/monotykamary/gdp-wired)'s Rust SDK (`gdp_rule!`,
-`gdp_fun!`, `#[derive(GdpChoice)]`).
+Each concern splits cleanly into a pure, zero-syscall policy layer
+(`c/core/`, statically audited with `ftlc -O0 --facts` across all 521 core
+functions) and an OS/TLS/IO driver layer (`c/driver/`), verified directly
+in-process by a native C23 formal-proof runner (`c/laws/`) using
+[gdp-wired](https://github.com/monotykamary/gdp-wired)'s pure C23 SDK
+(`gdp_wired_kernel.c`, zero solver trust, zero transport trust).
 
-| Concern | Pure policy (`crates/jev-core`) | Driver (`crates/jev-fabric`) |
+| Concern | Pure policy (`c/core/`) | Driver (`c/driver/`) |
 | --- | --- | --- |
-| Arguments and timers | `cli`, `time` | `cli`, `main` |
-| JSON, UTF-8, Jev wire | `codec` (strict JSON, wire, text) | |
-| Jev client, HTTPS, credentials | `jev_core`, `jev_client`, `jev_http` | `jev` (`ureq` + `rustls` + `ring`) |
+| Arguments and timers | `cli.c`, `time.c` | `cli.c`, `main.c`, `time.c` |
+| JSON, UTF-8, Jev wire | `codec.c`, `wire.c`, `text.c`, `print.c` | |
+| Jev client, HTTPS, credentials | `jev_core.c`, `jev_client.c`, `jev_http.c` | `jev.c`, `http.c` (vendored mbedTLS 3.6.2 + embedded Mozilla roots) |
 | Decisions | `decision/` (`config`, `profiles`, `wire`, `generated`, `local_core`, `http_core`, `targets_core`, `decision_core`, `cli_core`, `w`) | `decision/` (`decision`, `http`, `local`, `targets`, `math`, `cli`) |
-| Processes and sessions | `proc_report` | `proc/{unix,win}`, `session`, `watchdog` |
-| Durable jobs, `list`, `follow` | `jobs`, `streams` | `jobs` |
-| Storage format & locks | `store` | `store/{unix,win}` |
-| Reads by byte offset, rolling spools | `spool` | `spool` |
-| Watches | `monitor` | `monitor` |
-| JSONL sessions and session children | `serve` (`ServeCore`, `Hub`, `Feeder`) | `serve` |
+| Processes and sessions | `report.c` | `proc_{unix,win}.c`, `session.c`, `watchdog.c`, `sys.c` |
+| Durable jobs, `list`, `follow` | `jobs.c`, `streams.c` | `jobs.c` |
+| Storage format & locks | `store.c` | `store_{unix,win}.c` |
+| Reads by byte offset, rolling spools | `spool.c` | `spool.c` |
+| Watches | `monitor.c` | `monitor.c` |
+| JSONL sessions and session children | `serve.c` (`jev_hub_t`, `jev_feeder_t`, `jev_framer_t`) | `serve.c` |
 
-Because `crates/jev-core` is `#![no_std]` with zero dependencies, the Rust
-compiler enforces purity structurally: policy code cannot perform IO, read
-clocks, touch the filesystem, or spawn threads.
-`cargo run --release -p jev-laws` (also `bun run laws`) proves all 321 pure
-policy laws natively in Rust with
-[gdp-wired](https://github.com/monotykamary/gdp-wired) (`gdp-wired-solver` +
-zero-solver-trust `gdp-wired-kernel`), refutes broken variants, and checks
-every rule directly in-process against `crates/jev-core` and `crates/jev-fabric`;
-see [laws](laws.md) for what is and isn't proven.
+`bun run facts` (`ftlc -O0 --facts`) audits every pure policy function in
+`c/core/` to confirm zero OS syscalls (no filesystem, socket, process, clock, or
+env calls). `bun run laws` (`build/c/jev-laws`) proves all 328 pure policy law
+rows natively in C23 with [gdp-wired](https://github.com/monotykamary/gdp-wired)
+(re-verified locally by the pure-C23 `gdp_wired_kernel.c`), refutes all 76 broken
+variants, and runs all 59 differential checks directly in-process against
+`c/core/` and `c/driver/`; see [laws](laws.md) for what is and isn't proven.
 
 ## Execution
 

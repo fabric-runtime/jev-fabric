@@ -1,8 +1,8 @@
 {
   "name": "jev-fabric",
-  "version": "0.13.2",
+  "version": "0.14.0",
   "private": true,
-  "description": "Native Rust process orchestration with typed, explicit Jev decisions, proven with native gdp-wired laws.",
+  "description": "Native ISO C23 + FTLC process orchestration with typed, explicit Jev decisions, proven with native C23 gdp-wired laws.",
   "type": "module",
   "license": "MIT",
   "packageManager": "bun@1.4.4",
@@ -18,14 +18,12 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "jev-fabric": "build/rust/jev-fabric"
+    "jev-fabric": "build/c/jev-fabric"
   },
   "files": [
     "LICENSE",
     "README.md",
-    "Cargo.toml",
-    "Cargo.lock",
-    "crates",
+    "c",
     "clients",
     "docs",
     "examples",
@@ -35,19 +33,19 @@
     "static"
   ],
   "scripts": {
-    "build": "node scripts/build-rust.mjs --host-only",
-    "build:rust": "node scripts/build-rust.mjs --host-only",
-    "build:all": "node scripts/build-rust.mjs --all-targets --audit",
+    "build": "node scripts/build-c.mjs --host-only",
+    "build:c": "node scripts/build-c.mjs --host-only",
+    "build:asan": "node scripts/build-c.mjs --asan",
+    "build:ubsan": "node scripts/build-c.mjs --ubsan",
     "build:release": "sh scripts/build-release.sh",
     "typecheck": "tsc -p tsconfig.json",
-    "test:unit": "cargo test -p jev-core -p jev-fabric",
-    "laws": "cargo run --release -p jev-laws",
-    "laws:rust": "cargo run --release -p jev-laws",
-    "laws:doc": "cargo run --release -p jev-laws -- --doc",
-    "laws:doc:check": "cargo run --release -p jev-laws -- --doc-check",
-    "test:conformance": "bun run build && JEV_FABRIC_BIN=${JEV_FABRIC_BIN:-build/rust/jev-fabric} bun test test/conformance test/rust/vertical.test.ts",
-    "test:rust": "bun run test:unit && bun run laws && bun run test:conformance",
-    "test": "bun run typecheck && bun run test:unit && bun run laws && bun run laws:doc:check && bun run test:conformance"
+    "facts": "node scripts/build-c.mjs --facts",
+    "laws": "node scripts/build-c.mjs --laws && ./build/c/jev-laws",
+    "laws:doc": "node scripts/build-c.mjs --laws && ./build/c/jev-laws --doc",
+    "laws:doc:check": "node scripts/build-c.mjs --laws && ./build/c/jev-laws --doc-check",
+    "test:conformance": "bun run build && JEV_FABRIC_BIN=${JEV_FABRIC_BIN:-build/c/jev-fabric} bun test test/conformance test/c/vertical.test.ts",
+    "test:asan": "bun run build:asan && UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 JEV_FABRIC_BIN=build/c/jev-fabric-asan bun test test/conformance test/c/vertical.test.ts",
+    "test": "bun run typecheck && bun run build && bun run facts && bun run laws:doc:check && bun run test:conformance"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

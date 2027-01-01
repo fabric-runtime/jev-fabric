@@ -1,12 +1,12 @@
 // Shared harness for the black-box conformance suite. Every test drives the
-// binary named by JEV_FABRIC_BIN (default: build/rust/jev-fabric) through its
+// binary named by JEV_FABRIC_BIN (default: build/c/jev-fabric) through its
 // CLI or its `serve` JSONL protocol, with a private store under `.tmp/conformance-*`.
 import { expect } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 export const REPO = resolve(import.meta.dir, '../..');
-const DEFAULT_BIN = process.platform === 'win32' ? 'build/rust/jev-fabric.exe' : 'build/rust/jev-fabric';
+const DEFAULT_BIN = process.platform === 'win32' ? 'build/c/jev-fabric.exe' : 'build/c/jev-fabric';
 export const BIN = resolve(REPO, process.env.JEV_FABRIC_BIN ?? DEFAULT_BIN);
 export const OTHER_BIN = process.env.JEV_FABRIC_OTHER_BIN ? resolve(REPO, process.env.JEV_FABRIC_OTHER_BIN) : undefined;
 /**

@@ -5,11 +5,11 @@ description: Run, supervise and observe native processes with bounded receipts, 
 
 # jev-fabric
 
-`jev-fabric` is a single native Rust executable (~1.5 MB; no Node, Bun or Python
-to install). It owns child processes in their own process groups (or Job Objects
-on Windows), keeps bounded receipts and event logs, and makes **explicit** typed
-Jev decisions. No output ever triggers a model call by itself: you decide when
-to ask.
+`jev-fabric` is a single native ISO C23 executable (~1.3 MB, built with FTLC; no
+Node, Bun or Python to install). It owns child processes in their own process
+groups (or Job Objects on Windows), keeps bounded receipts and event logs, and
+makes **explicit** typed Jev decisions. No output ever triggers a model call by
+itself: you decide when to ask.
 
 Every command here starts with `jev-fabric --`; the leading `--` is optional and
 dropped (`jev-fabric exec ...` is the same call). Every other argument reaches the
@@ -18,7 +18,7 @@ child literally.
 ## Check the install
 
 ```bash
-jev-fabric -- --version        # 0.13.2-native (Rust 1.101.0; darwin-arm64)
+jev-fabric -- --version        # 0.14.0-native (C23/FTLC 0.6.1; darwin-arm64)
 jev-fabric -- capabilities     # {"version":…,"protocol":2,"store":1,"platform":…,"features":[…]}
 ```
 

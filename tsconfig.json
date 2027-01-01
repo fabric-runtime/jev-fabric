@@ -1,7 +1,7 @@
 {
   // TypeScript sources: conformance tests, scripts, the TypeScript `serve`
   // client, and examples. Both the runtime binary and all formal gdp-wired
-  // laws are 100% native Rust (`crates/jev-core`, `crates/jev-fabric`, `crates/jev-laws`).
+  // laws are 100% native ISO C23 (`c/core/`, `c/driver/`, `c/laws/`), built with FTLC.
   "compilerOptions": {
     "target": "ES2023",
     "module": "Preserve",

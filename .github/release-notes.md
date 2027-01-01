@@ -1,5 +1,12 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.14.0
+
+- **100% Native ISO C23 + FTLC rewrite**: Replaced the Rust workspace with pure ISO C23 (`c/core/`, `c/driver/`, `c/laws/`), built with [FTLC](https://rysana.com/ftlc) on Linux/macOS arm64 (~0.5 s cold builds, ~1.3 MB standalone binary) and portable Clang on macOS x64/universal and Windows x64/arm64.
+- **Embedded pooled HTTP/1.1 + TLS 1.2/1.3**: Vendored pure-C mbedTLS 3.6.2 + embedded Mozilla root CAs with warm keep-alive connection pooling, `CURL_CA_BUNDLE` support, strict timeouts, and bounded streaming reads.
+- **All 328 native C23 `gdp-wired 0.78.0` formal laws**: Ported all 9 formal law suites (193 laws, 76 broken variants refused, 59 differential checks) to `gdp-wired`'s pure-C23 zero-solver-trust kernel (`c/laws/`), plus whole-program `ftlc -O0 --facts` purity auditing across all 521 core functions (0 forbidden syscalls) and full Clang ASan+UBSan CI verification.
+- **Full compatibility preserved**: Protocol 2, store format 1, every CLI verb, `serve` JSONL protocol, and bidirectional on-disk store compatibility with 0.13.x remain unchanged.
+
 ## Changes in 0.13.2
 
 - Recheck all native process and decision laws with [gdp-wired v0.78.0](https://github.com/monotykamary/gdp-wired/tree/v0.78.0).
@@ -142,10 +149,10 @@ npx skills add fabric-runtime/jev-fabric
 | `jev-fabric-darwin-arm64.tar.gz` | macOS 11+, Apple silicon |
 | `jev-fabric-darwin-x64.tar.gz` | macOS 11+, Intel |
 | `jev-fabric-darwin-universal.tar.gz` | macOS 11+, universal |
-| `jev-fabric-linux-x64.tar.gz` | Linux x86_64, static musl |
-| `jev-fabric-linux-arm64.tar.gz` | Linux aarch64, static musl |
-| `jev-fabric-win32-x64.tar.gz` | Windows x64 (`+crt-static`) |
-| `jev-fabric-win32-arm64.tar.gz` | Windows arm64 (`+crt-static`) |
+| `jev-fabric-linux-x64.tar.gz` | Linux x86_64, static (FTLC) |
+| `jev-fabric-linux-arm64.tar.gz` | Linux aarch64, static (FTLC) |
+| `jev-fabric-win32-x64.tar.gz` | Windows x64 (Clang) |
+| `jev-fabric-win32-arm64.tar.gz` | Windows arm64 (Clang) |
 
 The installer picks the archive for your Mac's architecture and falls back to
 the universal one for releases that lack it. Update later with

@@ -59,7 +59,7 @@ try {
     cpSync(join(root, "LICENSE"), join(pkg, "LICENSE"));
     writeFileSync(
       join(pkg, "README.md"),
-      `# ${platform.name}\n\nThe ${platform.archive} native Rust executable for [jev-fabric](https://github.com/fabric-runtime/jev-fabric). Install \`jev-fabric\` instead; npm selects this package automatically.\n`,
+      `# ${platform.name}\n\nThe ${platform.archive} native ISO C23 executable for [jev-fabric](https://github.com/fabric-runtime/jev-fabric). Install \`jev-fabric\` instead; npm selects this package automatically.\n`,
     );
     json(join(pkg, "package.json"), {
       name: platform.name,
@@ -86,7 +86,7 @@ try {
   json(join(main, "package.json"), {
     name: "jev-fabric",
     version,
-    description: "Native Rust process orchestration with typed, explicit Jev decisions.",
+    description: "Native ISO C23 + FTLC process orchestration with typed, explicit Jev decisions.",
     ...common,
     main: "index.js",
     types: "index.d.ts",

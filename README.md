@@ -13,12 +13,15 @@ OpenAI, Gemini, Typesafe Jev, SubQ Snap, local llama.cpp servers and
 [other providers](docs/decisions.md#registered-presets-and-routing).
 The original `jev` command still works for existing scripts.
 
-Written in Rust (`#![no_std]` pure policy core in `crates/jev-core`, native
-driver in `crates/jev-fabric`) and built into a ~1.5 MB standalone executable
-with Cargo and `cargo-portable`, with every law
-of its pure core proven by [gdp-wired](https://github.com/monotykamary/gdp-wired)
-and held step-for-step against the compiled Rust code. No Node, Bun, Python or
-daemon at runtime. Independent of Pi, Codex, Claude or any other harness.
+Written in pure ISO C23 (zero-syscall pure policy core in `c/core/`, native
+OS/TLS driver in `c/driver/` with vendored mbedTLS 3.6.2 and embedded Mozilla
+root CAs) and built into a ~1.3 MB standalone executable in ~0.5 s with
+[FTLC](https://rysana.com/ftlc) (and portable Clang on macOS x64 and Windows),
+with every law of its pure core proven by
+[gdp-wired](https://github.com/monotykamary/gdp-wired) (zero-solver-trust pure
+C23 kernel) and held step-for-step against the compiled C23 code. No Node, Bun,
+Python or daemon at runtime. Independent of Pi, Codex, Claude or any other
+harness.
 
 ```text
 ● agent: starts a dev server, a test run, a game bridge
@@ -61,11 +64,11 @@ the prefix.
 
 The CLI, `serve`, the store and its formats stay compatible (protocol 2, store
 format 1). Compared to the earlier Bun-compiled TypeScript build (~90 MB), the
-native Rust executable is ~1.5 MB, starts in a few milliseconds, runs on any
-Linux distribution (static musl, no glibc version floor), and adds native
-Windows support. The embedded `run` verb has been removed — drive multi-step
-loops over `serve` with `clients/typescript/jev-fabric.ts` or
-`clients/python/jev_fabric.py`.
+native C23 executable is ~1.3 MB, compiles from scratch in ~0.5 seconds with
+FTLC, starts in a few milliseconds, runs statically on Linux with no glibc
+version floor, and supports native Windows. The embedded `run` verb has been
+removed — drive multi-step loops over `serve` with
+`clients/typescript/jev-fabric.ts` or `clients/python/jev_fabric.py`.
 
 Update any time with `jev-fabric -- update`. It prints and runs the same
 `curl … | sh`, and the variables above still apply.
@@ -87,18 +90,14 @@ this package.
 <details>
 <summary>Build from source</summary>
 
-Requires Rust (stable toolchain).
+Requires [FTLC](https://rysana.com/ftlc) (`curl -fsSL https://ftlc.sh | bash`) or Clang/GCC with C23 support.
 
 ```sh
-cargo build --release -p jev-fabric     # → target/release/jev-fabric
-# Copy the host build into the distribution directory:
-node scripts/build-rust.mjs             # → build/rust/jev-fabric
-build/rust/jev-fabric -- --help
-# All 6 targets with cargo-portable, each artifact audited:
-node scripts/build-rust.mjs --all-targets --audit
+node scripts/build-c.mjs                # → build/c/jev-fabric (~0.5 s with FTLC)
+build/c/jev-fabric -- --help
+node scripts/build-c.mjs --facts        # whole-program ftlc --facts purity audit on c/core/
+node scripts/build-c.mjs --asan         # Clang ASan + UBSan build for memory-safety testing
 ```
-
-The host build uses Cargo. Install cargo-portable for cross-compilation and ABI audits.
 
 </details>
 

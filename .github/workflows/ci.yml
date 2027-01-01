@@ -6,11 +6,11 @@ on:
   pull_request:
 
 jobs:
-  test:
+  test-unix:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -18,61 +18,48 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Install FTLC
+        run: |
+          curl -fsSL https://ftlc.sh | bash
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Run Rust unit tests, typecheck, all 321 native Rust gdp-wired laws, and conformance suites
+      - name: Build with FTLC, run facts purity audit, doc-check, conformance, Python, smoke, and ASan+UBSan
         shell: bash
         run: |
           set -euo pipefail
           bun run typecheck
-          cargo test -p jev-core -p jev-fabric
-          cargo run --release -p jev-laws
-          cargo run --release -p jev-laws -- --doc-check
           bun run build
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            JEV_FABRIC_BIN=build/rust/jev-fabric.exe bun test test/rust/windows.test.ts
-          else
-            JEV_FABRIC_BIN=build/rust/jev-fabric bun test test/conformance test/rust/vertical.test.ts
-            JEV_FABRIC_BIN=build/rust/jev-fabric python3 clients/python/test_jev_fabric.py
-            sh scripts/smoke.sh build/rust/jev-fabric
-          fi
+          bun run facts
+          bun run laws:doc:check
+          JEV_FABRIC_BIN=build/c/jev-fabric bun test test/conformance test/c/vertical.test.ts
+          JEV_FABRIC_BIN=build/c/jev-fabric python3 clients/python/test_jev_fabric.py
+          sh scripts/smoke.sh build/c/jev-fabric
+          bun run build:asan
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 JEV_FABRIC_BIN=build/c/jev-fabric-asan \
+            bun test test/conformance test/c/vertical.test.ts
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 JEV_FABRIC_BIN=build/c/jev-fabric-asan \
+            python3 clients/python/test_jev_fabric.py
 
-  cross-build:
-    runs-on: ubuntu-latest
+  test-windows:
+    runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@1.101.0
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
-      - uses: messense/setup-cargo-portable@main
-        with:
-          version: "0.11.0"
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
-          prepare: "true"
-      - name: Cross-compile and audit all 6 targets (macOS, Linux static musl, Windows)
-        run: node scripts/build-rust.mjs --all-targets --audit
-      - name: Smoke-test Linux x64 static musl binary and package release archives
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Build native C23 binary with Clang and run Windows vertical suite
+        shell: bash
         run: |
-          set -eux
-          ls -lh build/rust/*/jev-fabric*
-          sh scripts/smoke.sh build/rust/linux-x64/jev-fabric
-          sh scripts/package-release.sh linux-x64 build/rust/linux-x64/jev-fabric
-          sh scripts/package-release.sh linux-arm64 build/rust/linux-arm64/jev-fabric
-          sh scripts/package-release.sh darwin-arm64 build/rust/darwin-arm64/jev-fabric
-          sh scripts/package-release.sh darwin-x64 build/rust/darwin-x64/jev-fabric
-          sh scripts/package-release.sh win32-x64 build/rust/win32-x64/jev-fabric.exe
-          sh scripts/package-release.sh win32-arm64 build/rust/win32-arm64/jev-fabric.exe
-          (cd dist && sha256sum jev-fabric-*.tar.gz > SHA256SUMS)
-          JEV_FABRIC_ARCHIVE_DIR="$PWD/dist" JEV_FABRIC_PREFIX="$RUNNER_TEMP/prefix" sh install.sh
-          sh scripts/smoke.sh "$RUNNER_TEMP/prefix/bin/jev-fabric"
+          set -euo pipefail
+          bun run typecheck
+          node scripts/build-c.mjs --compiler clang
+          JEV_FABRIC_BIN=build/c/jev-fabric.exe bun test test/c/windows.test.ts
 
   install-script:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: |

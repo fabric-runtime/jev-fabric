@@ -68,8 +68,8 @@ commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 {
   printf 'jev-fabric %s for %s\n' "$version" "$platform"
   printf 'source: https://github.com/fabric-runtime/jev-fabric commit %s\n' "$commit"
-  printf 'compiled: native Rust (cargo-portable, scripts/build-rust.mjs --target %s)\n' "$platform"
-  printf 'rustc: %s\n' "$(rustc --version 2>/dev/null || echo unknown)"
+  printf 'compiled: native ISO C23 (scripts/build-c.mjs, %s)\n' "$platform"
+  printf 'compiler: %s\n' "$(ftlc --version 2>/dev/null | head -n 1 || clang --version 2>/dev/null | head -n 1 || echo unknown)"
   printf 'built: %s on %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uname -sm)"
   if [ -n "${GITHUB_RUN_ID:-}" ]; then
     printf 'workflow: %s/%s/actions/runs/%s\n' "${GITHUB_SERVER_URL:-https://github.com}" "${GITHUB_REPOSITORY:-}" "$GITHUB_RUN_ID"

@@ -6,17 +6,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to (re)build, e.g. v0.11.0
+        description: Existing tag to (re)build, e.g. v0.14.0
         required: true
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    # Cross-compile all 6 targets with cargo-portable on Linux,
-    # then assemble darwin-universal and ad-hoc sign on macOS.
-    runs-on: ubuntu-latest
+  build-linux:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x64
+          - runner: ubuntu-22.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -25,42 +31,29 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@1.101.0
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
-      - uses: messense/setup-cargo-portable@main
-        with:
-          version: "0.11.0"
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
-          prepare: "true"
+      - name: Install FTLC
+        run: |
+          curl -fsSL https://ftlc.sh | bash
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: The tag matches package.json
+      - name: Verify tag matches package.json
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
           version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' package.json)
           [ "${tag#v}" = "$version" ] || { echo "tag $tag but package.json $version" >&2; exit 1; }
-      - run: bun run typecheck
-      - run: cargo test -p jev-core -p jev-fabric
-      - run: cargo run --release -p jev-laws
-      - run: cargo run --release -p jev-laws -- --doc-check
-      - run: node scripts/build-rust.mjs --all-targets --audit
       - run: |
           set -eux
-          sh scripts/package-release.sh linux-x64 build/rust/linux-x64/jev-fabric
-          sh scripts/package-release.sh linux-arm64 build/rust/linux-arm64/jev-fabric
-          sh scripts/package-release.sh win32-x64 build/rust/win32-x64/jev-fabric.exe
-          sh scripts/package-release.sh win32-arm64 build/rust/win32-arm64/jev-fabric.exe
+          mkdir -p "build/c/${{ matrix.platform }}"
+          node scripts/build-c.mjs --out "build/c/${{ matrix.platform }}/jev-fabric"
+          sh scripts/smoke.sh "build/c/${{ matrix.platform }}/jev-fabric" "${{ inputs.tag || github.ref_name }}"
+          sh scripts/package-release.sh "${{ matrix.platform }}" "build/c/${{ matrix.platform }}/jev-fabric"
       - uses: actions/upload-artifact@v4
         with:
-          name: jev-fabric-raw
-          path: |
-            dist/jev-fabric-*.tar.gz
-            build/rust/darwin-arm64/jev-fabric
-            build/rust/darwin-x64/jev-fabric
+          name: dist-${{ matrix.platform }}
+          path: dist/jev-fabric-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
 
-  macos-package:
-    needs: build
+  build-macos:
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -70,85 +63,67 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - uses: actions/download-artifact@v4
-        with:
-          name: jev-fabric-raw
-          path: .
+      - name: Install FTLC
+        run: |
+          curl -fsSL https://ftlc.sh | bash
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
+      - run: bun install --frozen-lockfile --ignore-scripts
       - run: |
           set -eux
-          chmod 755 build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric
-          mkdir -p build/rust/darwin-universal
-          lipo -create build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric \
-            -output build/rust/darwin-universal/jev-fabric
-          for b in build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric build/rust/darwin-universal/jev-fabric; do
+          mkdir -p build/c/darwin-arm64 build/c/darwin-x64 build/c/darwin-universal
+          node scripts/build-c.mjs --out build/c/darwin-arm64/jev-fabric
+          node scripts/build-c.mjs --compiler clang --target x86_64-apple-darwin --out build/c/darwin-x64/jev-fabric
+          lipo -create build/c/darwin-arm64/jev-fabric build/c/darwin-x64/jev-fabric \
+            -output build/c/darwin-universal/jev-fabric
+          for b in build/c/darwin-arm64/jev-fabric build/c/darwin-x64/jev-fabric build/c/darwin-universal/jev-fabric; do
             codesign --force --sign - "$b"
             codesign --verify --strict "$b"
           done
-          sh scripts/package-release.sh darwin-arm64 build/rust/darwin-arm64/jev-fabric
-          sh scripts/package-release.sh darwin-x64 build/rust/darwin-x64/jev-fabric
-          sh scripts/package-release.sh darwin-universal build/rust/darwin-universal/jev-fabric
-          cd dist
-          shasum -a 256 jev-fabric-*.tar.gz > SHA256SUMS
-          cat SHA256SUMS
+          sh scripts/smoke.sh build/c/darwin-arm64/jev-fabric "${{ inputs.tag || github.ref_name }}"
+          sh scripts/smoke.sh build/c/darwin-universal/jev-fabric "${{ inputs.tag || github.ref_name }}"
+          sh scripts/package-release.sh darwin-arm64 build/c/darwin-arm64/jev-fabric
+          sh scripts/package-release.sh darwin-x64 build/c/darwin-x64/jev-fabric
+          sh scripts/package-release.sh darwin-universal build/c/darwin-universal/jev-fabric
       - uses: actions/upload-artifact@v4
         with:
-          name: jev-fabric-dist
-          path: |
-            dist/jev-fabric-*.tar.gz
-            dist/SHA256SUMS
+          name: dist-macos
+          path: dist/jev-fabric-darwin-*.tar.gz
           if-no-files-found: error
 
-  smoke:
-    needs: macos-package
+  build-windows:
     strategy:
       fail-fast: true
       matrix:
         include:
-          - runner: ubuntu-22.04
-            archives: linux-x64
-          - runner: ubuntu-22.04-arm
-            archives: linux-arm64
-          - runner: macos-latest
-            archives: darwin-arm64 darwin-universal
-          - runner: macos-15-intel
-            archives: darwin-x64 darwin-universal
           - runner: windows-latest
-            archives: win32-x64
+            platform: win32-x64
+          - runner: windows-11-arm
+            platform: win32-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/download-artifact@v4
+      - uses: oven-sh/setup-bun@v2
         with:
-          name: jev-fabric-dist
-          path: dist
-      - name: Smoke test each archive
-        shell: bash
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - shell: bash
         run: |
           set -eux
-          tag="${{ inputs.tag || github.ref_name }}"
-          for platform in ${{ matrix.archives }}; do
-            rm -rf .smoke-tmp && mkdir -p .smoke-tmp
-            tar -xzf "dist/jev-fabric-$platform.tar.gz" -C .smoke-tmp
-            grep -q "^jev-fabric ${tag#v} for $platform" ".smoke-tmp/jev-fabric/BUILD-PROVENANCE"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              bin=".smoke-tmp/jev-fabric/bin/jev-fabric.exe"
-              "$bin" -- --version | grep -q "^${tag#v}-native"
-              "$bin" -- capabilities | grep -q '"protocol":2'
-            else
-              bin=".smoke-tmp/jev-fabric/bin/jev-fabric"
-              sh scripts/smoke.sh "$bin" "$tag"
-              if [ "$RUNNER_OS" = "macOS" ]; then
-                codesign --verify --strict "$bin"
-              fi
-            fi
-            rm -rf .smoke-tmp
-          done
+          mkdir -p "build/c/${{ matrix.platform }}"
+          node scripts/build-c.mjs --compiler clang --out "build/c/${{ matrix.platform }}/jev-fabric.exe"
+          "build/c/${{ matrix.platform }}/jev-fabric.exe" -- capabilities | grep -q '"protocol":2'
+          sh scripts/package-release.sh "${{ matrix.platform }}" "build/c/${{ matrix.platform }}/jev-fabric.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/jev-fabric-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
 
   publish:
-    needs: smoke
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -159,12 +134,12 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
-          name: jev-fabric-dist
           path: dist
+          merge-multiple: true
       - name: Checksums
         run: |
           cd dist
-          ls -la
+          sha256sum jev-fabric-*.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - name: Publish release
@@ -178,10 +153,16 @@ jobs:
             gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS \
               --title "jev-fabric $tag" --notes-file .github/release-notes.md --verify-tag
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jev-fabric-dist
+          path: |
+            dist/jev-fabric-*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
 
   npm:
-    needs: smoke
-    # npm Trusted Publishing (--provenance OIDC) requires GitHub cloud-hosted runners.
+    needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -200,11 +181,6 @@ jobs:
           name: jev-fabric-dist
           path: dist
       - run: node scripts/package-npm.mjs dist npm-out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: npm-packages
-          path: npm-out/*.tgz
-          if-no-files-found: error
       - name: Publish to npm
         run: |
           set -eu

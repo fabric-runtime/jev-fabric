@@ -1,17 +1,25 @@
 #!/bin/sh
-# Build native Rust release executables with cargo-portable and
-# package each one into dist/jev-fabric-<platform>.tar.gz, then write
-# dist/SHA256SUMS.
+# Build native ISO C23 release executables (FTLC on tier-1 Unix hosts, Clang on
+# macOS x64 and Windows) and package each into dist/jev-fabric-<platform>.tar.gz.
 #
-#   sh scripts/build-release.sh                  # every platform
-#   sh scripts/build-release.sh linux-x64 ...    # some of them
+#   sh scripts/build-release.sh [platform ...]
 #
 # Platforms: linux-x64, linux-arm64, darwin-arm64, darwin-x64,
 # darwin-universal (lipo on macOS), win32-x64, win32-arm64.
 set -eu
 cd "$(dirname "$0")/.."
 
-platforms=${*:-linux-x64 linux-arm64 darwin-arm64 darwin-x64 darwin-universal win32-x64 win32-arm64}
+host_platform() {
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) echo darwin-arm64 ;;
+    Darwin-x86_64) echo darwin-x64 ;;
+    Linux-x86_64) echo linux-x64 ;;
+    Linux-aarch64 | Linux-arm64) echo linux-arm64 ;;
+    *) echo "unsupported host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+  esac
+}
+
+platforms=${*:-$(host_platform)}
 
 sign() {
   if command -v codesign >/dev/null 2>&1; then
@@ -20,34 +28,39 @@ sign() {
   fi
 }
 
-built=' '
-build() {
-  case $built in *" $1 "*) return 0 ;; esac
-  node scripts/build-rust.mjs --target "$1" --audit
-  case $1 in darwin-*) sign "build/rust/$1/jev-fabric" ;; esac
-  built="$built$1 "
-}
-
-rm -rf dist
 mkdir -p dist
 for platform in $platforms; do
-  case $platform in
-    linux-x64 | linux-arm64 | darwin-arm64 | darwin-x64)
-      build "$platform"
-      sh scripts/package-release.sh "$platform" "build/rust/$platform/jev-fabric"
+  case "$platform" in
+    linux-x64 | linux-arm64)
+      mkdir -p "build/c/$platform"
+      node scripts/build-c.mjs --out "build/c/$platform/jev-fabric"
+      sh scripts/package-release.sh "$platform" "build/c/$platform/jev-fabric"
       ;;
-    win32-x64 | win32-arm64)
-      build "$platform"
-      sh scripts/package-release.sh "$platform" "build/rust/$platform/jev-fabric.exe"
+    darwin-arm64)
+      mkdir -p build/c/darwin-arm64
+      node scripts/build-c.mjs --out build/c/darwin-arm64/jev-fabric
+      sign build/c/darwin-arm64/jev-fabric
+      sh scripts/package-release.sh darwin-arm64 build/c/darwin-arm64/jev-fabric
+      ;;
+    darwin-x64)
+      mkdir -p build/c/darwin-x64
+      node scripts/build-c.mjs --compiler clang --target x86_64-apple-darwin --out build/c/darwin-x64/jev-fabric
+      sign build/c/darwin-x64/jev-fabric
+      sh scripts/package-release.sh darwin-x64 build/c/darwin-x64/jev-fabric
       ;;
     darwin-universal)
-      build darwin-arm64
-      build darwin-x64
-      mkdir -p build/rust/darwin-universal
-      lipo -create build/rust/darwin-arm64/jev-fabric build/rust/darwin-x64/jev-fabric \
-        -output build/rust/darwin-universal/jev-fabric
-      sign build/rust/darwin-universal/jev-fabric
-      sh scripts/package-release.sh darwin-universal build/rust/darwin-universal/jev-fabric
+      mkdir -p build/c/darwin-arm64 build/c/darwin-x64 build/c/darwin-universal
+      node scripts/build-c.mjs --out build/c/darwin-arm64/jev-fabric
+      node scripts/build-c.mjs --compiler clang --target x86_64-apple-darwin --out build/c/darwin-x64/jev-fabric
+      lipo -create build/c/darwin-arm64/jev-fabric build/c/darwin-x64/jev-fabric \
+        -output build/c/darwin-universal/jev-fabric
+      sign build/c/darwin-universal/jev-fabric
+      sh scripts/package-release.sh darwin-universal build/c/darwin-universal/jev-fabric
+      ;;
+    win32-x64 | win32-arm64)
+      mkdir -p "build/c/$platform"
+      node scripts/build-c.mjs --compiler clang --out "build/c/$platform/jev-fabric.exe"
+      sh scripts/package-release.sh "$platform" "build/c/$platform/jev-fabric.exe"
       ;;
     *) echo "unknown platform: $platform" >&2; exit 2 ;;
   esac
