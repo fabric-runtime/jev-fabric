@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.13.2
+
+- Recheck all native process and decision laws with [gdp-wired v0.78.0](https://github.com/monotykamary/gdp-wired/tree/v0.78.0).
+
 ## Changes in 0.13.1
 
 - Recheck all native process and decision laws with [gdp-wired v0.77.1](https://github.com/monotykamary/gdp-wired/tree/v0.77.1).
