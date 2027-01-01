@@ -1,5 +1,9 @@
 Native process orchestration with typed, explicit Jev decisions.
 
+## Changes in 0.13.1
+
+- Recheck all native process and decision laws with [gdp-wired v0.77.1](https://github.com/monotykamary/gdp-wired/tree/v0.77.1).
+
 ## Changes in 0.13.0
 
 - **In-flight decision cancellation (`op: "cancel"`, feature `decision-cancel`)**: `jev-fabric -- serve` now accepts `{"op":"cancel","targetId":<id>}` to cancel an in-flight `decide` or `jev` request without poisoning the rest of the session’s warm connection pool or remaining budget.
