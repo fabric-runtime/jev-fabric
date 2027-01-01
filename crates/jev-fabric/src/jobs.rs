@@ -89,19 +89,29 @@ pub struct Cursor {
     offset: u64,
     decoder: Decoder,
     rolling: bool,
+    ring_bytes: u64,
 }
 
 impl Cursor {
     pub fn new(file: File, rolling: bool) -> Self {
-        Self::at(file, 0, rolling)
+        Self::at_with_ring(file, 0, rolling, spool_core::RING)
+    }
+
+    pub fn new_with_ring(file: File, rolling: bool, ring_bytes: u64) -> Self {
+        Self::at_with_ring(file, 0, rolling, ring_bytes)
     }
 
     pub fn at(file: File, offset: u64, rolling: bool) -> Self {
+        Self::at_with_ring(file, offset, rolling, spool_core::RING)
+    }
+
+    pub fn at_with_ring(file: File, offset: u64, rolling: bool, ring_bytes: u64) -> Self {
         Self {
             file,
             offset,
             decoder: Decoder::empty(),
             rolling,
+            ring_bytes: ring_bytes.clamp(spool_core::RING, spool_core::RING_MAX),
         }
     }
 }
@@ -150,9 +160,9 @@ pub fn observe_cursor(c: &mut Cursor, mut ring: Ring, stream: &str) -> CoreResul
     let (start, omitted, bytes) = if c.rolling {
         let h = spool::head_of(&c.file)?;
         let start = spool_core::minus(h.count, WINDOW).max(c.offset);
-        let bytes = spool::ring_bytes(&c.file, start, spool_core::minus(h.count, start))?;
+        let bytes = spool::ring_bytes_in(&c.file, start, spool_core::minus(h.count, start), c.ring_bytes)?;
         let after = spool::head_of(&c.file)?;
-        let lost = spool_core::overwritten(start, bytes.len() as u64, after.count);
+        let lost = spool_core::overwritten_in(start, bytes.len() as u64, after.count, c.ring_bytes);
         let lost_u = lost as usize;
         let slice = bytes[lost_u.min(bytes.len())..].to_vec();
         (start + lost, spool_core::minus(start, c.offset) + lost, slice)
@@ -718,8 +728,8 @@ pub fn list(out: &mut dyn FnMut(&str)) -> CoreResult<()> {
 }
 
 fn write_checked(id: &str, text: &str, out: &mut dyn FnMut(&str)) -> CoreResult<()> {
-    if cp_length(text) > 65_536 {
-        return fail(2, "write takes at most 65536 characters");
+    if cp_length(text) > spool_core::WRITE_MAX {
+        return fail(2, "write takes at most 1048576 characters");
     }
     let rec = spool::queue_write(id, text, false)?;
     out(&rec);
@@ -728,9 +738,9 @@ fn write_checked(id: &str, text: &str, out: &mut dyn FnMut(&str)) -> CoreResult<
 
 fn write_stdin(id: &str, out: &mut dyn FnMut(&str)) -> CoreResult<()> {
     let mut buf = Vec::new();
-    let mut reader = io::stdin().take(262_145);
+    let mut reader = io::stdin().take((spool_core::WRITE_MAX as u64 * 4) + 1);
     let _ = reader.read_to_end(&mut buf);
-    let text = codec::decode_utf8(&buf)?;
+    let text = codec::decode_utf8_with_limit(&buf, spool_core::WRITE_MAX * 4)?;
     write_checked(id, &text, out)
 }
 

@@ -137,14 +137,16 @@ describe.concurrent('session children', () => {
       [{ op: 'write', job: 'deadbeef', text: 'x' }, 22, 'native private job operation failed'],
       [{ op: 'read', job: a, stream: 'stdin' }, 2, 'stream must be "stdout" or "stderr"'],
       [{ op: 'read', job: a }, 2, 'missing field: stream'],
-      [{ op: 'read', job: a, stream: 'stdout', max: 65537 }, 2, 'max must be an integer from 1 to 65536'],
-      [{ op: 'read', job: a, stream: 'stdout', max: 0 }, 2, 'max must be an integer from 1 to 65536'],
+      [{ op: 'read', job: a, stream: 'stdout', max: 4194305 }, 2, 'max must be an integer from 1 to 4194304'],
+      [{ op: 'read', job: a, stream: 'stdout', max: 0 }, 2, 'max must be an integer from 1 to 4194304'],
       [{ op: 'read', job: a, stream: 'stdout', offset: -1 }, 2, 'offset must be a byte offset (a non-negative integer)'],
       [{ op: 'read', job: a, stream: 'stdout', encoding: 'hex' }, 2, 'encoding must be "text" or "base64"'],
       [{ op: 'read', job: a, stream: 'stdout', waitMs: 0 }, 2, 'waitMs must be an integer from 1 to 300000'],
-      [{ op: 'write', job: a, text: 'x'.repeat(65537) }, 2, 'text must be at most 65536 characters'],
+      [{ op: 'write', job: a, text: 'x'.repeat(1048577) }, 2, 'text must be at most 1048576 characters'],
       [{ op: 'write', job: a, text: 7 }, 2, 'text must be a string'],
       [{ op: 'spawn', argv: ['/bin/cat'], stdin: 'file' }, 2, 'stdin must be "pipe" or "null"'],
+      [{ op: 'spawn', argv: ['/bin/cat'], spoolBytes: 1048575 }, 2, 'spoolBytes must be an integer from 1048576 to 16777216'],
+      [{ op: 'spawn', argv: ['/bin/cat'], spoolBytes: 16777217 }, 2, 'spoolBytes must be an integer from 1048576 to 16777216'],
       [{ op: 'spawn', argv: ['/bin/cat'], input: 'pipe' }, 2, 'unknown request field: input'],
       [{ op: 'spawn', argv: ['/bin/cat'], cwd: 'relative' }, 2, 'cwd must be an absolute path'],
       [{ op: 'spawn', argv: ['/bin/pwd'], cwd: join(fx.root, 'nope') }, 2, 'cwd must be an existing directory'],
@@ -405,4 +407,26 @@ describe.concurrent('session children', () => {
     expect((await c.ok({ op: 'stop', job: flood })).state).toBe('cancelled');
     expect((await c.close()).code).toBe(0);
   }, 30000);
+
+  test('wide-io raises session child write, read max and opt-in spoolBytes', async () => {
+    const s = fx.store();
+    const c = await serve(fx, s);
+    const spawned = await c.ok({ op: 'spawn', argv: ['/bin/cat'], spoolBytes: 4194304 });
+    expect(spawned.spoolLimitBytes).toBe(4194304);
+    const payload = 'A'.repeat(200_000) + '\n';
+    expect(await c.ok({ op: 'write', job: spawned.id, text: payload })).toEqual({
+      id: spawned.id,
+      written: payload.length,
+      closed: false,
+    });
+    let got = '';
+    let off = 0;
+    while (got.length < payload.length) {
+      const r = await c.ok({ op: 'read', job: spawned.id, stream: 'stdout', offset: off, max: 262144, waitMs: 3000 });
+      got += r.text;
+      off = r.next;
+    }
+    expect(got).toBe(payload);
+    expect((await c.close()).code).toBe(0);
+  }, 20000);
 });

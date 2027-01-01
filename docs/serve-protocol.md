@@ -130,7 +130,7 @@ Error codes follow the CLI:
 | --- | --- | --- |
 | `exec` | `argv`, `stdin?`, `timeoutMs?`, `cwd?` | Process receipt, as `exec` |
 | `start` | `argv`, `timeoutMs?`, `label?`, `cwd?`, `input?` | `{"id": job}`, as `start` |
-| `spawn` | `argv`, `stdin?`, `timeoutMs?`, `label?`, `cwd?` | The session child's running state |
+| `spawn` | `argv`, `stdin?`, `timeoutMs?`, `label?`, `cwd?`, `spoolBytes?` | The session child's running state |
 | `write` | `job`, `text` | Write record |
 | `closeInput` | `job` | Write record |
 | `read` | `job`, `stream`, `offset?`, `max?`, `waitMs?`, `encoding?` | Read record |
@@ -144,7 +144,8 @@ Error codes follow the CLI:
 | `validate` | `request` | The validated Jev request, offline |
 | `jev` | `request`, `timeoutMs?`, `provider?`, `credential?` | The validated legacy Jev answer: `model`, `answers`, `usage` |
 | `validateDecision` | `request` | Structurally validated additive decision request, offline |
-| `decide` | `request`, `timeoutMs?`, `credential?` | Lossless decision result; inspect `status` and `budget` |
+| `decide` | `request`, `timeoutMs?`, `credential?`, `speculative?` | Lossless decision result; inspect `status` and `budget` |
+| `cancel` | `targetId` | `{"cancelled": bool, "targetId": ...}` — aborts an in-flight `decide`/`jev` request without poisoning the session |
 | `decisionProviders` | none | Registered preset definitions, offline; not live model discovery |
 | `resolveDecision` | `request` | Resolved target and adapter preflight, offline; requires `decision-targets` |
 
@@ -179,10 +180,10 @@ Error codes follow the CLI:
   `follow` has no serve op, since a request gets exactly one response; loop
   `events` with `after` set to the last sequence seen and `waitMs` instead. A
   skipped sequence means the ring evicted events.
-- `text` is at most 65536 Unicode characters, written to the child's stdin as UTF-8.
+- `text` is at most 1048576 Unicode characters, written to the child's stdin as UTF-8.
 - `stream` is `"stdout"` or `"stderr"`; `offset` is a byte offset (default 0);
-  `max` is 1..65536 bytes (default 65536); `encoding` is `"text"` (default) or
-  `"base64"`.
+  `max` is 1..4194304 bytes (default 65536); `encoding` is `"text"` (default) or
+  `"base64"`. `spawn` accepts optional `spoolBytes` (1048576..16777216, default 1048576).
 - `scope` is `"store"` (the default: the storage root's jobs, as the CLI's `list`)
   or `"session"` (this connection's session children, each with
   `"lifetime":"session"`). The store listing never includes session children.

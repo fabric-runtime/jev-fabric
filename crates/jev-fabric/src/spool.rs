@@ -49,11 +49,15 @@ pub fn head_of(file: &File) -> CoreResult<core::Head> {
 }
 
 pub fn ring_bytes(file: &File, start: u64, length: u64) -> CoreResult<Vec<u8>> {
+    ring_bytes_in(file, start, length, core::RING)
+}
+
+pub fn ring_bytes_in(file: &File, start: u64, length: u64, ring: u64) -> CoreResult<Vec<u8>> {
     if length == 0 {
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(length as usize);
-    for slice in core::slices(start, length) {
+    for slice in core::slices_in(start, length, ring) {
         let chunk = read_at(file, slice.at, slice.length as usize)?;
         out.extend_from_slice(&chunk);
     }
@@ -67,13 +71,13 @@ pub struct Seen {
     pub ended: bool,
 }
 
-fn rolling_look(file: &File, offset: u64, max: u64) -> CoreResult<Seen> {
+fn rolling_look(file: &File, offset: u64, max: u64, ring: u64) -> CoreResult<Seen> {
     let first = head_of(file)?;
-    let span = core::span(core::oldest(first.count), first.count, offset, max);
-    let bytes = ring_bytes(file, span.start, span.length)?;
+    let span = core::span(core::oldest_in(first.count, ring), first.count, offset, max);
+    let bytes = ring_bytes_in(file, span.start, span.length, ring)?;
     let after = head_of(file)?;
     let length = bytes.len() as u64;
-    let lost = core::overwritten(span.start, length, after.count);
+    let lost = core::overwritten_in(span.start, length, after.count, ring);
     let lost_usize = lost as usize;
     Ok(Seen {
         start: span.start + lost,
@@ -159,6 +163,7 @@ pub fn read(
     store::store_attempt(false)?;
     let meta = store::read_job_file(id, "meta.json", jobs_core::META_LIMIT)?;
     let public_id = jobs_core::public_id(id, &meta);
+    let ring_limit = jobs_core::meta_spool_limit(&meta);
     let (file, rolling) = open_stream(id, stream)?;
 
     let started = Instant::now();
@@ -170,7 +175,7 @@ pub fn read(
             status(id).map(|s| s.terminal).unwrap_or(false)
         };
         let look = if rolling {
-            rolling_look(&file, offset, max)?
+            rolling_look(&file, offset, max, ring_limit)?
         } else {
             plain_look(&file, offset, max, finished)?
         };

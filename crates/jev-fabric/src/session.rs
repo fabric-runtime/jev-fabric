@@ -120,6 +120,7 @@ pub fn start(
 
     let input = if pipe { Some(stdin_w) } else { drop(stdin_w); None };
 
+    let ring_bytes = jobs_core::meta_spool_limit(meta);
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let worker = WorkerShared::new(dir.to_string());
 
@@ -171,6 +172,7 @@ pub fn start(
             sup.stdin_file = Some(stdin_r);
             sup.logs = Some((out_w, err_w));
             sup.rolling = true;
+            sup.ring_bytes = ring_bytes;
             sup.cwd = &cwd_c;
             sup.cancel_flag = Some(cancel_c);
             sup.cancelled_as = Some(15); // SIGTERM
@@ -202,8 +204,8 @@ pub fn start(
         let sweep_done_c = Arc::clone(&sweep_done);
         let ended_cb = hooks.ended;
         std::thread::spawn(move || {
-            let out_cur = Cursor::new(out_r, true);
-            let err_cur = Cursor::new(err_r, true);
+            let out_cur = Cursor::new_with_ring(out_r, true, ring_bytes);
+            let err_cur = Cursor::new_with_ring(err_r, true, ring_bytes);
             let on_cancel = || {
                 cancel_c.store(true, Ordering::SeqCst);
             };
@@ -295,10 +297,10 @@ fn seen_offset(ring: &Ring, stream: &str, count: u64) -> u64 {
     }
 }
 
-fn tail_ring(f: &File) -> CoreResult<(Vec<u8>, bool, u64)> {
+fn tail_ring(f: &File, ring: u64) -> CoreResult<(Vec<u8>, bool, u64)> {
     let count = spool::head_of(f)?.count;
-    let start = spool_core::oldest(count).max(spool_core::minus(count, TAIL as u64));
-    let bytes = spool::ring_bytes(f, start, count.saturating_sub(start))?;
+    let start = spool_core::oldest_in(count, ring).max(spool_core::minus(count, TAIL as u64));
+    let bytes = spool::ring_bytes_in(f, start, count.saturating_sub(start), ring)?;
     Ok((bytes, count > TAIL as u64, count))
 }
 
@@ -317,13 +319,14 @@ fn reap_one(dir: &str) -> CoreResult<()> {
     let events_text = store::read_job_file(dir, "events.jsonl", SPOOL_LIMIT)?;
     let mut ring = saved_ring(&events_text);
 
+    let ring_bytes = jobs_core::meta_spool_limit(&meta);
     let out_f = store::open_spool(dir, "stdout.ring", false)?;
     let err_f = store::open_spool(dir, "stderr.ring", false)?;
-    let (o_bytes, o_cut, o_count) = tail_ring(&out_f)?;
-    let (e_bytes, e_cut, e_count) = tail_ring(&err_f)?;
+    let (o_bytes, o_cut, o_count) = tail_ring(&out_f, ring_bytes)?;
+    let (e_bytes, e_cut, e_count) = tail_ring(&err_f, ring_bytes)?;
 
-    let mut out_cur = Cursor::at(out_f, seen_offset(&ring, "stdout", o_count), true);
-    let mut err_cur = Cursor::at(err_f, seen_offset(&ring, "stderr", e_count), true);
+    let mut out_cur = Cursor::at_with_ring(out_f, seen_offset(&ring, "stdout", o_count), true, ring_bytes);
+    let mut err_cur = Cursor::at_with_ring(err_f, seen_offset(&ring, "stderr", e_count), true, ring_bytes);
     let (r1, _) = jobs::observe_cursor(&mut out_cur, ring, "stdout")?;
     let (r2, _) = jobs::observe_cursor(&mut err_cur, r1, "stderr")?;
     ring = r2;

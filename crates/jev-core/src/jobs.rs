@@ -64,18 +64,44 @@ pub fn label_field(label: &str) -> String {
 }
 
 pub fn meta(label: &str, started: &str, lifetime: &str, interactive: bool) -> String {
+    meta_with_spool(label, started, lifetime, interactive, SPOOL_LIMIT as u64)
+}
+
+pub fn meta_with_spool(
+    label: &str,
+    started: &str,
+    lifetime: &str,
+    interactive: bool,
+    spool_bytes: u64,
+) -> String {
     let input = if interactive {
         ",\"input\":\"pipe\""
     } else {
         ""
     };
+    let spool = if spool_bytes != SPOOL_LIMIT as u64 {
+        format!(",\"spoolLimitBytes\":{}", spool_bytes)
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"schemaVersion\":1,\"startedAt\":{}{},\"lifetime\":{}{}}}",
+        "{{\"schemaVersion\":1,\"startedAt\":{}{},\"lifetime\":{}{}{}}}",
         started,
         label_field(label),
         quote(lifetime),
-        input
+        input,
+        spool
     )
+}
+
+pub fn meta_spool_limit(m: &str) -> u64 {
+    match codec::field(&document(m), "spoolLimitBytes") {
+        Some(Json::Num(lex)) => match read_nat(lex) {
+            Some(n) if (crate::spool::RING..=crate::spool::RING_MAX).contains(&n) => n,
+            _ => crate::spool::RING,
+        },
+        _ => crate::spool::RING,
+    }
 }
 
 pub fn document(text: &str) -> Json {
@@ -156,7 +182,7 @@ pub fn with_id(id: &str, m: &str, receipt: &str) -> String {
     format!(
         "{{{},{},{}",
         identity(id, m),
-        "\"spoolLimitBytes\":1048576",
+        format!("\"spoolLimitBytes\":{}", meta_spool_limit(m)),
         rest
     )
 }
@@ -174,8 +200,9 @@ pub fn failed(id: &str, m: &str, message: &str) -> String {
 
 pub fn running(id: &str, m: &str) -> String {
     format!(
-        "{{\"schemaVersion\":1,{},\"state\":\"running\",\"spoolLimitBytes\":1048576}}",
-        identity(id, m)
+        "{{\"schemaVersion\":1,{},\"state\":\"running\",\"spoolLimitBytes\":{}}}",
+        identity(id, m),
+        meta_spool_limit(m)
     )
 }
 
@@ -467,9 +494,14 @@ fn read_positional(args: &[String], wait: u64, base64: bool) -> CoreResult<ReadP
         0
     };
     let max = if let Some(raw) = args.get(3) {
-        bounded_nat(raw, 1, 65_536, "max must be an integer from 1 to 65536")?
+        bounded_nat(
+            raw,
+            1,
+            crate::spool::READ_MAX,
+            "max must be an integer from 1 to 4194304",
+        )?
     } else {
-        65_536
+        crate::spool::READ_DEFAULT
     };
     Ok(ReadPlan {
         id,

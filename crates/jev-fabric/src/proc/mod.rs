@@ -35,6 +35,7 @@ pub struct Supervise<'a> {
     pub limit: usize,
     pub logs: Option<(File, File)>,
     pub rolling: bool,
+    pub ring_bytes: u64,
     pub cwd: &'a str,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub cancelled_as: Option<i32>,
@@ -57,6 +58,7 @@ impl<'a> Supervise<'a> {
             limit: TAIL,
             logs: None,
             rolling: false,
+            ring_bytes: RING,
             cwd: "",
             cancel_flag: None,
             cancelled_as: None,
@@ -185,15 +187,17 @@ pub(crate) fn write_file_at(file: &File, data: &[u8], offset: u64) -> std::io::R
 pub(crate) struct SpoolWriter {
     file: Option<File>,
     rolling: bool,
+    ring_bytes: u64,
     pub(crate) logged: u64,
     pub(crate) error: Option<i32>,
 }
 
 impl SpoolWriter {
-    pub(crate) fn new(file: Option<File>, rolling: bool) -> Self {
+    pub(crate) fn new_with_ring(file: Option<File>, rolling: bool, ring_bytes: u64) -> Self {
         Self {
             file,
             rolling,
+            ring_bytes: ring_bytes.clamp(RING, jev_core::spool::RING_MAX),
             logged: 0,
             error: None,
         }
@@ -214,10 +218,11 @@ impl SpoolWriter {
             return;
         }
         if self.rolling {
+            let ring = self.ring_bytes;
             let mut i = 0;
             while i < data.len() {
-                let at = self.logged % RING;
-                let n = (data.len() - i).min((RING - at) as usize);
+                let at = self.logged % ring;
+                let n = (data.len() - i).min((ring - at) as usize);
                 let f = self.file.as_ref().unwrap();
                 if let Err(e) = write_file_at(f, &data[i..i + n], RING_HEAD + at) {
                     self.error = Some(e.raw_os_error().unwrap_or(5));

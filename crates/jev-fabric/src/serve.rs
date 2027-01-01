@@ -58,6 +58,7 @@ struct SessionState {
     hub: Hub,
     children: HashMap<String, ChildIO>,
     watches: Vec<Arc<AtomicBool>>,
+    decisions: HashMap<String, (Arc<AtomicBool>, Arc<Ticket>)>,
     concluded_code: Option<i32>,
     ending_message: String,
 }
@@ -96,6 +97,7 @@ impl Session {
                 hub: Hub::new(),
                 children: HashMap::new(),
                 watches: Vec::new(),
+                decisions: HashMap::new(),
                 concluded_code: None,
                 ending_message: String::new(),
             }),
@@ -348,6 +350,7 @@ impl Session {
         timeout: Option<u64>,
         label: String,
         cwd: String,
+        spool_bytes: u64,
     ) {
         {
             let has_room = self.state.lock().unwrap_or_else(|e| e.into_inner()).hub.room();
@@ -397,7 +400,7 @@ impl Session {
             ticket.send(Err(err));
         };
 
-        let meta = jobs_core::meta(&label, &store::clock_ms(), "session", pipe);
+        let meta = jobs_core::meta_with_spool(&label, &store::clock_ms(), "session", pipe, spool_bytes);
         if let Err(e) = store::put(&dir, "meta.json", &meta) {
             fail_child(self, &dir, e, ticket);
             return;
@@ -587,8 +590,9 @@ impl Session {
                 timeout,
                 label,
                 cwd,
+                spool_bytes,
             } => {
-                self.handle_spawn(id, argv, pipe, timeout, label, cwd);
+                self.handle_spawn(id, argv, pipe, timeout, label, cwd, spool_bytes);
             }
             Op::List { sessions: true } => {
                 let started = self
@@ -626,40 +630,111 @@ impl Session {
                 credential,
             } => {
                 let sess = Arc::clone(self);
-                self.spawn_task(id, move || {
-                    if sess.remaining() <= core::GRACE {
-                        return core::expired();
+                let key = core::encoded_id(&id);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let ticket = self.ticket(id);
+                {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.decisions
+                        .insert(key.clone(), (Arc::clone(&cancel_flag), Arc::clone(&ticket)));
+                }
+                std::thread::spawn(move || {
+                    let res = if cancel_flag.load(Ordering::SeqCst) {
+                        fail(130, "decision cancelled")
+                    } else if sess.remaining() <= core::GRACE {
+                        core::expired()
+                    } else {
+                        match core::validated(&request) {
+                            Ok(checked) => {
+                                let cap = timeout.unwrap_or(core::MAX_TIMEOUT);
+                                sess.jev.evaluate_encoded(
+                                    sess.scope_remaining(),
+                                    &checked,
+                                    cap,
+                                    &provider,
+                                    &credential,
+                                )
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    {
+                        let mut g = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((stored, _)) = g.decisions.get(&key) {
+                            if Arc::ptr_eq(stored, &cancel_flag) {
+                                g.decisions.remove(&key);
+                            }
+                        }
                     }
-                    let cap = timeout.unwrap_or(core::MAX_TIMEOUT);
-                    let checked = core::validated(&request)?;
-                    sess.jev.evaluate_encoded(
-                        sess.scope_remaining(),
-                        &checked,
-                        cap,
-                        &provider,
-                        &credential,
-                    )
+                    ticket.send(res);
                 });
             }
             Op::Decide {
                 request,
                 timeout,
                 credential,
+                speculative,
             } => {
                 let sess = Arc::clone(self);
-                self.spawn_task(id, move || {
-                    if sess.remaining() <= core::GRACE {
-                        return core::expired();
+                let key = core::encoded_id(&id);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let ticket = self.ticket(id);
+                {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.decisions
+                        .insert(key.clone(), (Arc::clone(&cancel_flag), Arc::clone(&ticket)));
+                }
+                std::thread::spawn(move || {
+                    let res = if cancel_flag.load(Ordering::SeqCst) {
+                        fail(130, "decision cancelled")
+                    } else if sess.remaining() <= core::GRACE {
+                        core::expired()
+                    } else {
+                        match jev_core::codec::encode_with_limit(&request, core::LINE_MAX) {
+                            Ok(text) => {
+                                let cap = timeout.unwrap_or(core::MAX_TIMEOUT);
+                                sess.jev.evaluate_decision_encoded_opts(
+                                    sess.scope_remaining(),
+                                    &text,
+                                    &credential,
+                                    cap,
+                                    speculative,
+                                    Some(&cancel_flag),
+                                )
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    {
+                        let mut g = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((stored, _)) = g.decisions.get(&key) {
+                            if Arc::ptr_eq(stored, &cancel_flag) {
+                                g.decisions.remove(&key);
+                            }
+                        }
                     }
-                    let cap = timeout.unwrap_or(core::MAX_TIMEOUT);
-                    let text = jev_core::codec::encode_with_limit(&request, core::LINE_MAX)?;
-                    sess.jev.evaluate_decision_encoded(
-                        sess.scope_remaining(),
-                        &text,
-                        &credential,
-                        cap,
-                    )
+                    ticket.send(res);
                 });
+            }
+            Op::Cancel { target_id } => {
+                let key = core::encoded_id(&target_id);
+                let found = {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.decisions.remove(&key)
+                };
+                let cancelled = if let Some((flag, target_ticket)) = found {
+                    flag.store(true, Ordering::SeqCst);
+                    target_ticket.send(fail(130, "decision cancelled"));
+                    true
+                } else {
+                    false
+                };
+                let result = format!(
+                    "{{\"cancelled\":{},\"targetId\":{}}}",
+                    if cancelled { "true" } else { "false" },
+                    key
+                );
+                self.reply(id, Ok(result));
             }
             Op::ValidateDecision { request } => {
                 self.reply(id, core::validated_decision(&request));

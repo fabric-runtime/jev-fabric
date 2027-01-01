@@ -328,8 +328,8 @@ pub fn supervise_bytes(mut s: Supervise<'_>) -> CoreResult<Raw<Vec<u8>>> {
         Some((o, e)) => (Some(o), Some(e)),
         None => (None, None),
     };
-    let mut out_spool = SpoolWriter::new(log_out, s.rolling);
-    let mut err_spool = SpoolWriter::new(log_err, s.rolling);
+    let mut out_spool = SpoolWriter::new_with_ring(log_out, s.rolling, s.ring_bytes);
+    let mut err_spool = SpoolWriter::new_with_ring(log_err, s.rolling, s.ring_bytes);
 
     if !validate_request(&s) {
         out_spool.finish();

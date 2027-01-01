@@ -318,8 +318,16 @@ pub fn supervise_bytes(mut s: Supervise<'_>) -> CoreResult<Raw<Vec<u8>>> {
         Some((o, e)) => (Some(o), Some(e)),
         None => (None, None),
     };
-    let out_spool = Arc::new(Mutex::new(SpoolWriter::new(log_out, s.rolling)));
-    let err_spool = Arc::new(Mutex::new(SpoolWriter::new(log_err, s.rolling)));
+    let out_spool = Arc::new(Mutex::new(SpoolWriter::new_with_ring(
+        log_out,
+        s.rolling,
+        s.ring_bytes,
+    )));
+    let err_spool = Arc::new(Mutex::new(SpoolWriter::new_with_ring(
+        log_err,
+        s.rolling,
+        s.ring_bytes,
+    )));
 
     let finish_spools = || {
         out_spool.lock().unwrap_or_else(|e| e.into_inner()).finish();

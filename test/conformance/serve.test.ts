@@ -142,7 +142,7 @@ print(json.dumps({"protocol": banner["ready"]["protocol"], "stdout": reply["resu
     const c = await serve(fx, s);
     const Z = 'a'.repeat(32);
     const unknownOp = 'unknown op: use exec, start, spawn, write, closeInput, read, status, events, wait, stop, watch, list, '
-      + 'capabilities, validate, jev, decide, validateDecision or decisionProviders';
+      + 'capabilities, validate, jev, decide, validateDecision, decisionProviders, resolveDecision or cancel';
     const cases: [unknown, unknown, number, string][] = [
       [{ id: 'a', op: 'launch' }, 'a', 2, unknownOp],
       [{ id: 'b', op: 'exec', argv: ['/bin/echo'], timeout: 5 }, 'b', 2, 'unknown request field: timeout'],

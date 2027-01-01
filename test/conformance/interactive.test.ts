@@ -141,11 +141,10 @@ describe.concurrent('interactive jobs', () => {
       [['read', id], 2, 'usage: read [--wait-ms N] [--base64] <id> <stdout|stderr> [offset] [max]'],
       [['read', id, 'stdin'], 2, 'stream must be stdout or stderr'],
       [['read', id, 'stdout', 'x'], 2, 'offset must be a byte offset'],
-      [['read', id, 'stdout', '0', '0'], 2, 'max must be an integer from 1 to 65536'],
-      [['read', id, 'stdout', '0', '65537'], 2, 'max must be an integer from 1 to 65536'],
+      [['read', id, 'stdout', '0', '0'], 2, 'max must be an integer from 1 to 4194304'],
+      [['read', id, 'stdout', '0', '4194305'], 2, 'max must be an integer from 1 to 4194304'],
       [['read', '--wait-ms', '0', id, 'stdout'], 2, '--wait-ms must be an integer from 1 to 300000'],
       [['read', '--wait-ms', '300001', id, 'stdout'], 2, '--wait-ms must be an integer from 1 to 300000'],
-      [['write', id, '--', 'x'.repeat(65537)], 2, 'write takes at most 65536 characters'],
       [['write', id], 2, JOB_USAGE],
       [['write', id, 'x'], 2, JOB_USAGE],
       [['write', id, '--stdin', 'extra'], 2, JOB_USAGE],
@@ -165,6 +164,7 @@ describe.concurrent('interactive jobs', () => {
     const pipe = await s.start(['--input', 'pipe', '/bin/sh', '-c', 'cat > /dev/null']);
     expectOut(await s.ok(['write', pipe, '--', 'é'.repeat(32768), 'é'.repeat(32767)]), [writeRecord(pipe, 131071)]);
     expect(await s.run(['write', pipe, '--stdin'], { input: new Uint8Array([0xc3]) })).toMatchObject({ code: 22, out: '', err: 'truncated UTF-8\n' });
+    expect(await s.run(['write', pipe, '--stdin'], { input: Buffer.from('x'.repeat(1048577)) })).toMatchObject({ code: 2, out: '', err: 'write takes at most 1048576 characters\n' });
     await s.ok(['close-input', pipe]);
     expect((await s.wait(pipe)).state).toBe('exited');
   });

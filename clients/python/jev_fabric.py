@@ -429,6 +429,7 @@ class Fabric:
         timeout_ms: Optional[int] = None,
         label: Optional[str] = None,
         cwd: Optional[str] = None,
+        spool_bytes: Optional[int] = None,
     ) -> Json:
         """Start a session child and return its running state (``id`` is ``s-…``).
 
@@ -437,11 +438,17 @@ class Fabric:
         its stdin stays open for :meth:`write`; ``"null"`` starts it closed.
         """
         return self._call(
-            "spawn", argv=list(argv), stdin=stdin, timeoutMs=timeout_ms, label=label, cwd=cwd
+            "spawn",
+            argv=list(argv),
+            stdin=stdin,
+            timeoutMs=timeout_ms,
+            label=label,
+            cwd=cwd,
+            spoolBytes=spool_bytes,
         )
 
     def write(self, job: str, text: str) -> Json:
-        """Append up to 65536 characters to an interactive child's stdin, in order."""
+        """Append up to 1048576 characters to an interactive child's stdin, in order."""
         return self._call("write", job=job, text=text)
 
     def close_input(self, job: str) -> Json:
@@ -523,6 +530,7 @@ class Fabric:
         *,
         timeout_ms: Optional[int] = None,
         credential: Optional[str] = None,
+        speculative: Optional[bool] = None,
     ) -> Json:
         """One decision against the shared evaluation budget. Check ``status``.
 
@@ -532,7 +540,17 @@ class Fabric:
         if "profile" in request:
             self._require_decision_targets()
             _profile_name(request["profile"])
-        return self._call("decide", request=request, timeoutMs=timeout_ms, credential=credential)
+        return self._call(
+            "decide",
+            request=request,
+            timeoutMs=timeout_ms,
+            credential=credential,
+            speculative=speculative,
+        )
+
+    def cancel(self, target_id: Union[str, int]) -> Json:
+        """Cancel an in-flight ``decide`` or ``jev`` request by its wire id."""
+        return self._call("cancel", targetId=target_id)
 
     def _require_decision_targets(self) -> None:
         if "decision-targets" not in self.ready.get("features", []):

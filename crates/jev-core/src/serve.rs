@@ -30,7 +30,7 @@ pub const CHILDREN_MAX: usize = 16;
 pub const PENDING_MAX: usize = 64;
 pub const WORKER_GRACE: u64 = 5_000;
 
-pub const UNKNOWN_OP: &str = "unknown op: use exec, start, spawn, write, closeInput, read, status, events, wait, stop, watch, list, capabilities, validate, jev, decide, validateDecision or decisionProviders";
+pub const UNKNOWN_OP: &str = "unknown op: use exec, start, spawn, write, closeInput, read, status, events, wait, stop, watch, list, capabilities, validate, jev, decide, validateDecision, decisionProviders, resolveDecision or cancel";
 
 pub const EXPIRED_CODE: i32 = 124;
 pub const EXPIRED_MSG: &str = "serve deadline expired";
@@ -216,6 +216,7 @@ pub enum Op {
         timeout: Option<u64>,
         label: String,
         cwd: String,
+        spool_bytes: u64,
     },
     Status {
         job: String,
@@ -270,6 +271,10 @@ pub enum Op {
         request: Json,
         timeout: Option<u64>,
         credential: String,
+        speculative: bool,
+    },
+    Cancel {
+        target_id: Json,
     },
     Jev {
         request: Json,
@@ -415,15 +420,59 @@ fn offset_field(found: Option<&Json>) -> CoreResult<u64> {
 
 fn max_field(found: Option<&Json>) -> CoreResult<u64> {
     match found {
-        None => Ok(65_536),
-        Some(v) => within(v, 65_536, "max must be an integer from 1 to 65536"),
+        None => Ok(crate::spool::READ_DEFAULT),
+        Some(v) => within(
+            v,
+            crate::spool::READ_MAX,
+            "max must be an integer from 1 to 4194304",
+        ),
+    }
+}
+
+fn spool_bytes_field(found: Option<&Json>) -> CoreResult<u64> {
+    match found {
+        None => Ok(crate::spool::RING),
+        Some(v) => {
+            let n = within(
+                v,
+                crate::spool::RING_MAX,
+                "spoolBytes must be an integer from 1048576 to 16777216",
+            )?;
+            if n < crate::spool::RING {
+                return fail(2, "spoolBytes must be an integer from 1048576 to 16777216");
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn optional_bool(found: Option<&Json>, key: &str) -> CoreResult<bool> {
+    match found {
+        None => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        _ => fail(2, format!("{} must be a boolean", key)),
+    }
+}
+
+fn target_id_field(fields: &[(String, Json)]) -> CoreResult<Json> {
+    let v = need(fields, "targetId")?;
+    match v {
+        Json::Num(_) => Ok(v.clone()),
+        Json::Str(s) => {
+            if cp_length(s) <= 128 {
+                Ok(v.clone())
+            } else {
+                fail(22, "targetId must be at most 128 characters")
+            }
+        }
+        _ => fail(2, "targetId must be a string or number"),
     }
 }
 
 fn write_text_field(fields: &[(String, Json)]) -> CoreResult<String> {
     let raw = text_field(fields, "text")?;
-    if cp_length(raw) > 65_536 {
-        return fail(2, "text must be at most 65536 characters");
+    if cp_length(raw) > crate::spool::WRITE_MAX {
+        return fail(2, "text must be at most 1048576 characters");
     }
     Ok(raw.to_string())
 }
@@ -466,7 +515,7 @@ fn allowed(fields: &[(String, Json)], keys: &[&str]) -> CoreResult<()> {
 }
 
 const PROVIDERS: &[&str] = &["typesafe", "openrouter", "vercel", "subq"];
-const WIDE: &[&str] = &["decide", "validateDecision", "resolveDecision"];
+const WIDE: &[&str] = &["decide", "validateDecision", "resolveDecision", "write"];
 
 fn op_of(name: &str, f: &[(String, Json)]) -> CoreResult<Op> {
     match name {
@@ -500,7 +549,7 @@ fn op_of(name: &str, f: &[(String, Json)]) -> CoreResult<Op> {
             })
         }
         "spawn" => {
-            allowed(f, &["argv", "stdin", "timeoutMs", "label", "cwd"])?;
+            allowed(f, &["argv", "stdin", "timeoutMs", "label", "cwd", "spoolBytes"])?;
             let argv = argv_field(f)?;
             let input = choice(
                 find(f, "stdin"),
@@ -511,12 +560,14 @@ fn op_of(name: &str, f: &[(String, Json)]) -> CoreResult<Op> {
             let timeout = timeout_field(f, time_core::JOB_MAX)?;
             let label = label_field(find(f, "label"))?;
             let cwd = cwd_field(f)?;
+            let spool_bytes = spool_bytes_field(find(f, "spoolBytes"))?;
             Ok(Op::Spawn {
                 argv,
                 pipe: input == "pipe",
                 timeout,
                 label,
                 cwd,
+                spool_bytes,
             })
         }
         "write" => {
@@ -639,11 +690,18 @@ fn op_of(name: &str, f: &[(String, Json)]) -> CoreResult<Op> {
             })
         }
         "decide" => {
-            allowed(f, &["request", "timeoutMs", "credential"])?;
+            allowed(f, &["request", "timeoutMs", "credential", "speculative"])?;
             Ok(Op::Decide {
                 request: need(f, "request")?.clone(),
                 timeout: timeout_field(f, MAX_TIMEOUT)?,
                 credential: credential_field(find(f, "credential"))?,
+                speculative: optional_bool(find(f, "speculative"), "speculative")?,
+            })
+        }
+        "cancel" => {
+            allowed(f, &["targetId"])?;
+            Ok(Op::Cancel {
+                target_id: target_id_field(f)?,
             })
         }
         "validateDecision" => {
@@ -942,7 +1000,7 @@ pub fn validated_decision(req: &Json) -> CoreResult<String> {
     codec::encode_with_limit(&checked, LINE_MAX)
 }
 
-fn encoded_id(value: &Json) -> String {
+pub fn encoded_id(value: &Json) -> String {
     codec::encode(value).unwrap_or_else(|_| "null".to_string())
 }
 

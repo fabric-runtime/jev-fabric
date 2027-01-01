@@ -1414,6 +1414,172 @@ fn concurrent_decision_held() -> Agreement {
     Agreement::ok(checked)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, GdpChoice)]
+pub enum SpeculativeOp {
+    Reserve = 0,
+    SpeculativeTransientFail = 1,
+    StrictTransientFail = 2,
+    KnownOk = 3,
+    KnownOver = 4,
+}
+
+gdp_rule! {
+    crate = ::gdp_wired::ir;
+    pub rule SpeculativeCancelBudget {
+        params { calls: Nat, limit: Nat }
+        inputs { kind: SpeculativeOp, used: Nat }
+        state {
+            remaining: Nat = calls,
+            evaluations: Nat = 0,
+            in_flight: Nat = 0,
+            tokens: Nat = 0,
+            stopped: bool = false,
+        }
+        flags {
+            can_reserve = kind == SpeculativeOp::Reserve && !stopped && remaining > 0 && tokens < limit;
+            spec_fail = kind == SpeculativeOp::SpeculativeTransientFail && in_flight > 0;
+            strict_fail = kind == SpeculativeOp::StrictTransientFail && in_flight > 0;
+            ok_finish = kind == SpeculativeOp::KnownOk && in_flight > 0 && tokens + used <= limit;
+            over_finish = kind == SpeculativeOp::KnownOver && in_flight > 0;
+        }
+        step {
+            remaining = if can_reserve { remaining - 1 }
+                else if strict_fail || over_finish { 0 }
+                else { remaining };
+            evaluations = if can_reserve { evaluations + 1 } else { evaluations };
+            in_flight = if can_reserve { in_flight + 1 }
+                else if spec_fail || strict_fail || ok_finish || over_finish { in_flight - 1 }
+                else { in_flight };
+            tokens = if ok_finish { tokens + used }
+                else if over_finish { limit + 1 }
+                else { tokens };
+            stopped = if strict_fail || over_finish || (ok_finish && tokens + used >= limit) { true } else { stopped };
+        }
+        law never_overshoots_calls("speculative or cancelled dispatches never exceed max-evaluations") {
+            evaluations <= calls
+        }
+        law remaining_bounded("remaining plus evaluations never exceeds initial calls") {
+            remaining + evaluations <= calls
+        }
+        law inflight_bounded("in-flight calls never exceed dispatched evaluations") {
+            in_flight <= evaluations
+        }
+        step_law speculative_preserves_session("a speculative or cancelled transport failure does not poison an unstopped session") {
+            when { kind == SpeculativeOp::SpeculativeTransientFail && in_flight > 0 && !stopped }
+            then { !after.stopped && after.remaining == remaining && after.evaluations == evaluations }
+        }
+        step_law strict_stops_session("a strict transport failure still stops future dispatches") {
+            when { kind == SpeculativeOp::StrictTransientFail && in_flight > 0 }
+            then { after.stopped && after.remaining == 0 }
+        }
+    }
+}
+
+gdp_rule! {
+    crate = ::gdp_wired::ir;
+    pub rule SpeculativeCancelRefundBug {
+        params { calls: Nat, limit: Nat }
+        inputs { kind: SpeculativeOp, used: Nat }
+        state {
+            remaining: Nat = calls,
+            evaluations: Nat = 0,
+            in_flight: Nat = 0,
+            tokens: Nat = 0,
+            stopped: bool = false,
+        }
+        flags {
+            can_reserve = kind == SpeculativeOp::Reserve && !stopped && remaining > 0 && tokens < limit;
+            spec_fail = kind == SpeculativeOp::SpeculativeTransientFail && in_flight > 0;
+        }
+        step {
+            remaining = if can_reserve { remaining - 1 }
+                else if spec_fail { remaining + 1 }
+                else { remaining };
+            evaluations = if can_reserve { evaluations + 1 } else { evaluations };
+            in_flight = if can_reserve { in_flight + 1 }
+                else if spec_fail { in_flight - 1 }
+                else { in_flight };
+            tokens = tokens;
+            stopped = stopped;
+        }
+        law remaining_bounded("remaining plus evaluations never exceeds initial calls") {
+            remaining + evaluations <= calls
+        }
+    }
+}
+
+fn speculative_cancel_held() -> Agreement {
+    let mut r = Rng::new(97);
+    let mut checked = 0usize;
+    for _ in 0..300 {
+        let calls = (1 + r.next(10)) as u64;
+        let limit = (10 + r.next(100)) as u64;
+        let mut cb = jev_policy::ConcurrentBudget::new(4, jev_policy::budget(calls, limit));
+        let mut rule = SpeculativeCancelBudget::new(SpeculativeCancelBudgetParams { calls, limit }).unwrap();
+        let mut in_flight = 0u64;
+        for _ in 0..40 {
+            let pick = r.next(5);
+            let used = r.next(35) as u64;
+            let (kind, actual_used) = match pick {
+                0 => {
+                    if cb.try_reserve().is_some() {
+                        in_flight += 1;
+                    }
+                    (SpeculativeOp::Reserve, 0)
+                }
+                1 => {
+                    if in_flight > 0 {
+                        in_flight -= 1;
+                        let _ = cb.account_decision_speculative(Usage::Unknown);
+                    }
+                    (SpeculativeOp::SpeculativeTransientFail, 0)
+                }
+                2 => {
+                    if in_flight > 0 {
+                        in_flight -= 1;
+                        let _ = cb.stop_budget();
+                    }
+                    (SpeculativeOp::StrictTransientFail, 0)
+                }
+                3 => {
+                    if in_flight > 0 && cb.budget.tokens + used <= limit {
+                        in_flight -= 1;
+                        let _ = cb.account_decision_speculative(Usage::Known { input: used, output: 0 });
+                        (SpeculativeOp::KnownOk, used)
+                    } else {
+                        (SpeculativeOp::KnownOk, used)
+                    }
+                }
+                _ => {
+                    if in_flight > 0 {
+                        in_flight -= 1;
+                        let _ = cb.account_decision_speculative(Usage::Known { input: limit + 1, output: 0 });
+                    }
+                    (SpeculativeOp::KnownOver, 0)
+                }
+            };
+            rule.step(SpeculativeCancelBudgetInput { kind, used: actual_used }).unwrap();
+            checked += 1;
+            let st = rule.state();
+            if st.remaining != cb.budget.remaining
+                || st.evaluations != cb.budget.evaluations
+                || st.tokens != cb.budget.tokens
+                || st.stopped != cb.stopped
+            {
+                return Agreement::fail(
+                    checked,
+                    format!(
+                        "speculative budget mismatch: rule=({},{},{},{}) real=({},{},{},{})",
+                        st.remaining, st.evaluations, st.tokens, st.stopped,
+                        cb.budget.remaining, cb.budget.evaluations, cb.budget.tokens, cb.stopped
+                    ),
+                );
+            }
+        }
+    }
+    Agreement::ok(checked)
+}
+
 pub fn entries() -> Vec<Entry> {
     let (hub_m, hub_laws, hub_steps) = hub_spec(HubBugs::default());
     let broken_hub = |what: &'static str, bug: HubBugs| {
@@ -1523,6 +1689,23 @@ pub fn entries() -> Vec<Entry> {
             vec![held(
                 "jev_core::jev_core::ConcurrentBudget over 500 randomized concurrent schedules",
                 concurrent_decision_held,
+            )],
+        ),
+        Entry::rule(
+            "serve",
+            "speculative and cancelled decision budget",
+            SpeculativeCancelBudget::machine(),
+            SpeculativeCancelBudget::laws(),
+            SpeculativeCancelBudget::step_laws(),
+            vec![Broken::rule(
+                "a session that refunds a dispatched speculative evaluation",
+                SpeculativeCancelRefundBug::machine(),
+                SpeculativeCancelRefundBug::laws(),
+                SpeculativeCancelRefundBug::step_laws(),
+            )],
+            vec![held(
+                "jev_core::jev_core::ConcurrentBudget::account_decision_speculative over 300 schedules",
+                speculative_cancel_held,
             )],
         ),
         Entry::decisions(

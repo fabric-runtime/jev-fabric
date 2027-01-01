@@ -2,6 +2,7 @@
 //! dispatch (`auto`/`pooled`/`exec`), and serialized `serve` session
 //! (`src/jev/{credentials,http,jev,session,input,cli}.ts`).
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -413,6 +414,13 @@ impl crate::decision::decision::DecisionBudgetSink for JevSession {
         res
     }
 
+    fn account_speculative(&self, usage: Usage) -> (Budget, &'static str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let res = g.state.account_decision_speculative(usage);
+        g.client.budget = g.state.budget;
+        res
+    }
+
     fn stop_budget(&self) -> Budget {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let b = g.state.stop_budget();
@@ -643,29 +651,18 @@ impl JevSession {
         credential: &str,
         cap: u64,
     ) -> CoreResult<String> {
-        if self.concurrency == 1 {
-            return self.use_client(|client| {
-                #[cfg(feature = "http")]
-                let res = crate::decision::decision::evaluate_for(
-                    scope_remaining,
-                    client,
-                    request_json,
-                    credential,
-                    cap,
-                    self.http.as_ref(),
-                );
-                #[cfg(not(feature = "http"))]
-                let res = crate::decision::decision::evaluate_for(
-                    scope_remaining,
-                    client,
-                    request_json,
-                    credential,
-                    cap,
-                );
-                crate::decision::decision::encoded(res)
-            });
-        }
+        self.evaluate_decision_encoded_opts(scope_remaining, request_json, credential, cap, false, None)
+    }
 
+    pub fn evaluate_decision_encoded_opts(
+        &self,
+        scope_remaining: u64,
+        request_json: &str,
+        credential: &str,
+        cap: u64,
+        speculative: bool,
+        cancelled: Option<&AtomicBool>,
+    ) -> CoreResult<String> {
         let settings_timeout = self
             .inner
             .lock()
@@ -690,23 +687,27 @@ impl JevSession {
 
         #[cfg(feature = "http")]
         {
-            crate::decision::decision::evaluate_prepared_concurrent(
+            crate::decision::decision::evaluate_prepared_concurrent_opts(
                 started,
                 ms,
                 &prepared,
                 credential,
                 self,
+                speculative,
+                cancelled,
                 self.http.as_ref(),
             )
         }
         #[cfg(not(feature = "http"))]
         {
-            crate::decision::decision::evaluate_prepared_concurrent(
+            crate::decision::decision::evaluate_prepared_concurrent_opts(
                 started,
                 ms,
                 &prepared,
                 credential,
                 self,
+                speculative,
+                cancelled,
             )
         }
     }

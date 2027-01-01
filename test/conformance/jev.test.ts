@@ -793,4 +793,38 @@ describe.concurrent('decide against a local fake endpoint (http://127.0.0.1, all
     expect(inflightByTag.get(tag)?.max).toBe(4);
     expect(await f4.close()).toBe(0);
   });
+
+  test('serve cancel aborts an in-flight decide and speculative failures do not poison the session', async () => {
+    const s = fx.store();
+    const c = await serve(fx, s, ['--decision-concurrency', '4', '4', '1000'], env());
+    const caps = await c.ok({ op: 'capabilities' });
+    expect(caps.features).toContain('decision-cancel');
+    expect(caps.features).toContain('wide-io');
+
+    // Start a slow speculative call (delayed via a barrier that never releases on its own), then cancel it.
+    const slowReq = local(`/barrier/2/cancel-${serial++}`);
+    const inflight = c.send({ id: 'spec-1', op: 'decide', request: slowReq, speculative: true, timeoutMs: 3000 });
+    await Bun.sleep(60);
+    const cancelled = await c.ok({ id: 'cancel-1', op: 'cancel', targetId: 'spec-1' });
+    expect(cancelled).toEqual({ cancelled: true, targetId: 'spec-1' });
+    const specRes = await inflight;
+    expect(specRes).toEqual({ id: 'spec-1', ok: false, error: { code: 130, message: 'decision cancelled' } });
+
+    // Cancelling an already-finished/unknown id is idempotent.
+    expect(await c.ok({ id: 'cancel-2', op: 'cancel', targetId: 'spec-1' })).toEqual({ cancelled: false, targetId: 'spec-1' });
+
+    // A speculative transport failure (closed port) does NOT poison the warm session.
+    const badReq = {
+      provider: 'custom', api: 'system-one', endpoint: 'http://127.0.0.1:1/nope', model: 'm', allowLocal: true,
+      state: 's', questions: { q: { type: 'boolean', instructions: 'x' } },
+    };
+    const badRes = await c.send({ id: 'spec-2', op: 'decide', request: badReq, speculative: true, timeoutMs: 500 });
+    expect(badRes.ok).toBe(false);
+
+    // Subsequent normal decision in the SAME session still succeeds!
+    const okRes = await c.send({ id: 'ok-1', op: 'decide', request: local(`/ok-${serial++}`) });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.result.status).toBe('ok');
+    expect(await c.close()).toEqual({ code: 0, err: '' });
+  });
 });

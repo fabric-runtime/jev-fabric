@@ -9,8 +9,11 @@ use crate::print::{boolean, quote};
 use crate::streams;
 
 pub const RING: u64 = 1_048_576;
+pub const RING_MAX: u64 = 16_777_216;
 pub const HEAD_SIZE: u64 = 16;
-pub const READ_MAX: u64 = 65_536;
+pub const READ_DEFAULT: u64 = 65_536;
+pub const READ_MAX: u64 = 4_194_304;
+pub const WRITE_MAX: usize = 1_048_576;
 
 pub const fn minus(a: u64, b: u64) -> u64 {
     a.saturating_sub(b)
@@ -42,8 +45,12 @@ pub const fn from(offset: u64, oldest: u64) -> u64 {
     if offset > oldest { offset } else { oldest }
 }
 
+pub const fn oldest_in(count: u64, ring: u64) -> u64 {
+    minus(count, ring)
+}
+
 pub const fn oldest(count: u64) -> u64 {
-    minus(count, RING)
+    oldest_in(count, RING)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +77,9 @@ pub struct Slice {
     pub length: u64,
 }
 
-pub fn slices(start: u64, length: u64) -> Vec<Slice> {
-    let at = start % RING;
-    let first = length.min(minus(RING, at));
+pub fn slices_in(start: u64, length: u64, ring: u64) -> Vec<Slice> {
+    let at = start % ring;
+    let first = length.min(minus(ring, at));
     let second = minus(length, first);
     if second == 0 {
         vec![Slice {
@@ -93,9 +100,17 @@ pub fn slices(start: u64, length: u64) -> Vec<Slice> {
     }
 }
 
-pub const fn overwritten(start: u64, length: u64, after: u64) -> u64 {
-    let lost = minus(oldest(after), start);
+pub fn slices(start: u64, length: u64) -> Vec<Slice> {
+    slices_in(start, length, RING)
+}
+
+pub const fn overwritten_in(start: u64, length: u64, after: u64, ring: u64) -> u64 {
+    let lost = minus(oldest_in(after, ring), start);
     if length < lost { length } else { lost }
+}
+
+pub const fn overwritten(start: u64, length: u64, after: u64) -> u64 {
+    overwritten_in(start, length, after, RING)
 }
 
 const fn continuation(b: u8) -> bool {

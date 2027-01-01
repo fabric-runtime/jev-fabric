@@ -31,6 +31,8 @@ pub const FEATURES: &[&str] = &[
     "gemini-decisions",
     "decision-media",
     "decision-concurrency",
+    "decision-cancel",
+    "wide-io",
 ];
 
 pub fn platform_of(os: &str, arch: &str) -> String {

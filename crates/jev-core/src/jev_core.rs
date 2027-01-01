@@ -120,6 +120,14 @@ impl ConcurrentBudget {
         (next, reason)
     }
 
+    pub fn account_decision_speculative(&mut self, u: Usage) -> (Budget, &'static str) {
+        match u {
+            Usage::Known { input, output } => self.account_decision(Usage::Known { input, output }),
+            Usage::Unknown => (self.budget, "unknown-usage"),
+            Usage::Invalid => (self.budget, "invalid-usage"),
+        }
+    }
+
     pub fn stop_budget(&mut self) -> Budget {
         self.stopped = true;
         self.budget = decision_core::stop_budget(self.budget);

@@ -275,7 +275,8 @@ export interface DecisionResolution {
   profile?: string;
 }
 export type DecisionEvidence = Pick<DecisionRequest, 'state' | 'questions' | 'images' | 'media'>;
-export interface DecisionCallOptions { timeoutMs?: number; credential?: string }
+export interface DecisionCallOptions { timeoutMs?: number; credential?: string; speculative?: boolean }
+export interface CancelResult { cancelled: boolean; targetId: string | number }
 type FrozenDecisionJSON = null | boolean | number | string | readonly FrozenDecisionJSON[] | { readonly [key: string]: FrozenDecisionJSON };
 export type DecisionTargetSnapshot = Readonly<Omit<DecisionTarget, 'providerOptions'>> & {
   readonly providerOptions?: { readonly [key: string]: FrozenDecisionJSON };
@@ -573,7 +574,7 @@ export class Fabric {
    */
   spawn(
     argv: string[],
-    options: { stdin?: 'pipe' | 'null'; timeoutMs?: number; label?: string; cwd?: string } = {},
+    options: { stdin?: 'pipe' | 'null'; timeoutMs?: number; label?: string; cwd?: string; spoolBytes?: number } = {},
   ): Promise<JobState> {
     return this.call('spawn', {
       argv,
@@ -581,10 +582,11 @@ export class Fabric {
       timeoutMs: options.timeoutMs,
       label: options.label,
       cwd: options.cwd,
+      spoolBytes: options.spoolBytes,
     });
   }
 
-  /** Appends up to 65536 characters to an interactive child's stdin, in order. */
+  /** Appends up to 1048576 characters to an interactive child's stdin, in order. */
   write(job: string, text: string): Promise<WriteRecord> {
     return this.call('write', { job, text });
   }
@@ -595,7 +597,7 @@ export class Fabric {
   }
 
   /**
-   * Up to `max` (default and limit 65536) bytes of one stream from `offset`.
+   * Up to `max` (default 65536, limit 4194304) bytes of one stream from `offset`.
    * With `waitMs` (1..300000), a long poll: it answers as soon as bytes past
    * `offset` exist, the stream ends, or `waitMs` passes.
    */
@@ -678,7 +680,17 @@ export class Fabric {
       if (!Object.hasOwn(request, 'profile')) invalidConfig();
       profileName(request.profile);
     }
-    return this.call('decide', { request, timeoutMs: options.timeoutMs, credential: options.credential });
+    return this.call('decide', {
+      request,
+      timeoutMs: options.timeoutMs,
+      credential: options.credential,
+      speculative: options.speculative,
+    });
+  }
+
+  /** Cancel an in-flight `decide` or `jev` request by its wire id without poisoning the session. */
+  cancel(targetId: string | number): Promise<CancelResult> {
+    return this.call('cancel', { targetId });
   }
 
   /** Resolve routing offline; credentials are named, never retrieved. */

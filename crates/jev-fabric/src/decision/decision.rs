@@ -1,6 +1,7 @@
 //! One decision evaluation on the session's Jev client & budget
 //! (`src/decision/decision.ts`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use jev_core::codec::{self, field, Json};
@@ -319,6 +320,12 @@ pub trait DecisionBudgetSink {
     /// Atomically account reported usage after dispatch and return the updated
     /// budget snapshot and exhaustion reason.
     fn account(&self, usage: Usage) -> (Budget, &'static str);
+    /// Atomically account reported usage in speculative/cancelled mode: known
+    /// usage is strictly charged (and token exhaustion still stops the budget),
+    /// while unknown/invalid usage does not poison future calls.
+    fn account_speculative(&self, usage: Usage) -> (Budget, &'static str) {
+        self.account(usage)
+    }
     /// Atomically stop future dispatches after a transport/decode uncertainty.
     fn stop_budget(&self) -> Budget;
 }
@@ -333,11 +340,42 @@ pub fn evaluate_prepared_concurrent(
     sink: &dyn DecisionBudgetSink,
     #[cfg(feature = "http")] cached: Option<&HttpClient>,
 ) -> CoreResult<String> {
+    evaluate_prepared_concurrent_opts(
+        started,
+        ms,
+        prepared,
+        credential,
+        sink,
+        false,
+        None,
+        #[cfg(feature = "http")]
+        cached,
+    )
+}
+
+pub fn evaluate_prepared_concurrent_opts(
+    started: Instant,
+    ms: u64,
+    prepared: &PreparedTarget,
+    credential: &str,
+    sink: &dyn DecisionBudgetSink,
+    speculative: bool,
+    cancelled: Option<&AtomicBool>,
+    #[cfg(feature = "http")] cached: Option<&HttpClient>,
+) -> CoreResult<String> {
+    let is_cancelled = || cancelled.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return fail(130, "decision cancelled");
+    }
     if sink.try_reserve().is_none() {
         return fail(1, "decision budget exhausted");
     }
 
     let elapsed = started.elapsed().as_millis() as u64;
+    if is_cancelled() {
+        sink.abort_before_dispatch();
+        return fail(130, "decision cancelled");
+    }
     if elapsed >= ms {
         sink.abort_before_dispatch();
         return fail(124, "decision deadline expired before credentials");
@@ -364,6 +402,10 @@ pub fn evaluate_prepared_concurrent(
             return Err(e);
         }
     };
+    if is_cancelled() {
+        sink.abort_before_dispatch();
+        return fail(130, "decision cancelled");
+    }
     let elapsed2 = started.elapsed().as_millis() as u64;
     if elapsed2 >= ms {
         sink.abort_before_dispatch();
@@ -395,7 +437,9 @@ pub fn evaluate_prepared_concurrent(
         );
         match res {
             Err(e) => {
-                sink.stop_budget();
+                if !speculative && !is_cancelled() {
+                    sink.stop_budget();
+                }
                 Err(e)
             }
             Ok(value) => {
@@ -404,7 +448,11 @@ pub fn evaluate_prepared_concurrent(
                     "input_tokens",
                     "output_tokens",
                 ));
-                let (next, reason) = sink.account(u);
+                let (next, reason) = if speculative || is_cancelled() {
+                    sink.account_speculative(u)
+                } else {
+                    sink.account(u)
+                };
                 Ok(d::decorate(d::status(value), next, reason))
             }
         }
@@ -433,7 +481,9 @@ pub fn evaluate_prepared_concurrent(
         );
         match response {
             Err(e) => {
-                sink.stop_budget();
+                if !speculative && !is_cancelled() {
+                    sink.stop_budget();
+                }
                 Err(e)
             }
             Ok(ex) => {
@@ -441,7 +491,9 @@ pub fn evaluate_prepared_concurrent(
                 let text = codec::decode_utf8_with_limit(&ex.bytes, d::LIMIT);
                 let inner = match text {
                     Err(e) => {
-                        sink.stop_budget();
+                        if !speculative && !is_cancelled() {
+                            sink.stop_budget();
+                        }
                         Err(e)
                     }
                     Ok(t) => {
@@ -460,7 +512,11 @@ pub fn evaluate_prepared_concurrent(
                                 format!("decision HTTP status {}", status),
                             )
                         };
-                        let (next, reason) = sink.account(usage);
+                        let (next, reason) = if speculative || is_cancelled() {
+                            sink.account_speculative(usage)
+                        } else {
+                            sink.account(usage)
+                        };
                         match reply {
                             Ok(v) => Ok(d::decorate(d::status(v), next, reason)),
                             Err(e) => Ok(d::decorate(
@@ -476,5 +532,8 @@ pub fn evaluate_prepared_concurrent(
         }
     };
 
+    if is_cancelled() {
+        return fail(130, "decision cancelled");
+    }
     d::encode(&result?)
 }
